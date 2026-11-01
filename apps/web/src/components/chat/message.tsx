@@ -1413,7 +1413,7 @@ type AssistantNode = { merged: ChatMessage[] } | { single: ChatMessage };
 
 /**
  * 整轮过程折叠（对齐 deepseek-harness 的 turn process）：
- * - 运行中：抬头显示「Pudding思考中 · 用时 N」，过程默认也收起，点开才看思考、工具与阶段回复；
+ * - 运行中：抬头显示「Pudding努力中 · 用时 N」，过程默认也收起，点开才看思考、工具与阶段回复；
  * - 结束后：抬头显示「已完成 · 用时 N」，过程保持收起（用户手动展开过就保持展开）；
  * - 失败：过程保持展开且不能收起，抬头显示「本轮失败」。
  * 运行中不再自动展开、结束再自动收起，避免过程内容「冒出来又缩回去」。
@@ -1472,7 +1472,7 @@ function RunProcessSection({
 					<ChevronRightIcon className="size-4 shrink-0" />
 				)) : null}
 				{running ? (
-					<Shimmer as="span" duration={1}>Pudding思考中</Shimmer>
+					<Shimmer as="span" duration={1}>Pudding努力中</Shimmer>
 				) : (
 					<span>{failed ? "本轮失败" : "已完成"}</span>
 				)}
