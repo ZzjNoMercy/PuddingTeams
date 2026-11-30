@@ -4,6 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { registerPiWorkerFixture } from './installed-worker-fixture.mjs';
 
 const cli = process.argv[2];
 if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-manager-resources-revision.mjs /absolute/path/to/puddingteams');
@@ -37,6 +38,7 @@ let started = false;
 try {
   await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
   started = true;
+  await registerPiWorkerFixture(base);
   const manager = await readAgent('manager');
   const savedManager = await request('PATCH', '/api/agents/manager/manager', { expectedRevision: manager.extensionRevision, description: 'new manager' });
   assert.equal(savedManager.status, 200, JSON.stringify(savedManager.body));

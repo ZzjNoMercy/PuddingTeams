@@ -1,4 +1,4 @@
-import { registerPuddingClawFixture } from './installed-worker-fixture.mjs';
+import { registerPiWorkerFixture, registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -52,6 +52,7 @@ try {
   await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
   started = true;
   await registerPuddingClawFixture(base);
+  await registerPiWorkerFixture(base);
   const agent = (await ok('GET', '/api/agents')).agents.find((item) => item.name === 'puddingclaw');
   assert.ok(agent);
   await ok('PUT', '/api/agents/puddingclaw/connector', { extensionId: 'puddingclaw', connectorId: 'puddingclaw', transport: 'spawn', config: { command: worker }, expectedRevision: agent.extensionRevision });

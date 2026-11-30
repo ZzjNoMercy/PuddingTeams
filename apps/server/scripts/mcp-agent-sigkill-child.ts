@@ -16,6 +16,7 @@ await mcpCredentials.init();
 const mcpServers = new McpServerStore(paths.config, mcpCredentials);
 const teams = new TeamsStore({ state: paths.state, assets: paths.assets, managedWorkspaces: paths.managedWorkspaces }, paths.unscopedWorkspace, 900_000, credentials);
 await teams.init();
+await teams.upsertAgent({ name: "pi-b", description: "Pi fixture", connector: { extensionId: "pi", connectorId: "pi", transport: "sdk", config: {} }, enabled: true });
 await mcpServers.create({ id: "docs", displayName: "Old", definition: { command: "echo", env: { API_TOKEN: "${API_TOKEN}" } }, secrets: { API_TOKEN: "old-token" } });
 const agent = await teams.getAgent("pi-b");
 if (!agent) throw new Error("pi-b missing");

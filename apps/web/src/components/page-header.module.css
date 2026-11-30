@@ -1,0 +1,68 @@
+/* 模块页头的唯一规格：标题 26 / 说明 12.5 / 操作位右侧。
+   横向内边距由页面通过 --page-header-gutter 提供，保证与内容左边缘对齐。 */
+.header {
+	display: flex;
+	flex-shrink: 0;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 24px;
+	padding: 20px var(--page-header-gutter, 30px) 18px;
+	border-bottom: 1px solid var(--home-line, var(--border));
+	background: transparent;
+}
+
+.copy {
+	min-width: 0;
+}
+
+.title {
+	margin: 0;
+	color: var(--home-text, var(--foreground));
+	font-size: 26px;
+	font-weight: 550;
+	line-height: 1.2;
+	letter-spacing: -0.02em;
+	overflow-wrap: anywhere;
+}
+
+.description {
+	max-width: 760px;
+	margin: 8px 0 0;
+	color: var(--home-text-3, var(--muted-foreground));
+	font-size: 12.5px;
+	line-height: 1.7;
+}
+
+.actions {
+	display: flex;
+	flex-shrink: 0;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 8px;
+	margin-left: auto;
+}
+
+@media (max-width: 760px) {
+	.header {
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: 14px;
+		padding: 18px var(--page-header-gutter, 18px) 16px;
+	}
+
+	.title {
+		font-size: 22px;
+	}
+
+	.description {
+		margin-top: 6px;
+		font-size: 12px;
+	}
+
+	.actions {
+		width: 100%;
+		justify-content: flex-start;
+	}
+}

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ChevronRightIcon, CopyIcon, LoaderIcon, MoreHorizontalIcon, PlusIcon, RefreshCwIcon, SearchIcon, Settings2Icon, TrashIcon, UserCheckIcon } from "lucide-react";
 import { toast } from "sonner";
+import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -80,8 +81,8 @@ function probeSummary(probe: AgentProbeResult): string {
 	return probe.ok ? "探测健康" : `探测异常：${probe.error ?? `exit ${probe.exitCode}`}`;
 }
 
-/** 内置 Worker 为平台本地 Pi 角色；随平台提供的外部连接插件不代表内置角色。 */
-function isBuiltinWorker(agent: AgentConfig, connectorCatalog: CatalogEntry[]): boolean {
+/** 本地 Pi 使用平台内置 Connector，不代表角色本身随平台预置。 */
+function isLocalPiWorker(agent: AgentConfig, connectorCatalog: CatalogEntry[]): boolean {
 	if (agent.pinned || agent.connector?.connectorId !== "pi") return false;
 	const entry = connectorCatalog.find(
 		(item) => item.manifest.kind === "connector" && item.manifest.id === agent.connector!.extensionId,
@@ -458,7 +459,7 @@ export function AgentsPane() {
 			else setLoadError(agentResult.reason instanceof Error ? agentResult.reason.message : String(agentResult.reason));
 			if (catalogResult.status === "fulfilled") setConnectorCatalog(catalogResult.value);
 			else {
-				// 目录不可用时安全回退：无法确认 builtin 标签的 Worker 都进入第三方组。
+				// 目录不可用时安全回退：无法确认本地 Pi Connector 的 Worker 都进入外部 Connector 组。
 				setConnectorCatalog([]);
 				const err: unknown = catalogResult.reason;
 				toast.error(err instanceof Error ? err.message : String(err));
@@ -554,8 +555,8 @@ export function AgentsPane() {
 
 	const managers = agents.filter((agent) => agent.pinned);
 	const workers = agents.filter((agent) => !agent.pinned);
-	const builtinWorkers = workers.filter((agent) => isBuiltinWorker(agent, connectorCatalog));
-	const thirdPartyWorkers = workers.filter((agent) => !isBuiltinWorker(agent, connectorCatalog));
+	const localPiWorkers = workers.filter((agent) => isLocalPiWorker(agent, connectorCatalog));
+	const connectorWorkers = workers.filter((agent) => !isLocalPiWorker(agent, connectorCatalog));
 	const normalizedQuery = query.trim().toLocaleLowerCase();
 	const matchesQuery = (agent: AgentConfig) => !normalizedQuery || [
 		agent.name,
@@ -564,9 +565,9 @@ export function AgentsPane() {
 		agent.connector?.connectorId ?? "",
 	].some((value) => value.toLocaleLowerCase().includes(normalizedQuery));
 	const visibleManagers = managers.filter(matchesQuery);
-	const visibleBuiltinWorkers = builtinWorkers.filter(matchesQuery);
-	const visibleThirdPartyWorkers = thirdPartyWorkers.filter(matchesQuery);
-	const visibleCount = visibleManagers.length + visibleBuiltinWorkers.length + visibleThirdPartyWorkers.length;
+	const visibleLocalPiWorkers = localPiWorkers.filter(matchesQuery);
+	const visibleConnectorWorkers = connectorWorkers.filter(matchesQuery);
+	const visibleCount = visibleManagers.length + visibleLocalPiWorkers.length + visibleConnectorWorkers.length;
 
 	const renderAgentCard = (agent: AgentConfig) => {
 		const description = agent.description;
@@ -586,7 +587,7 @@ export function AgentsPane() {
 							{description || "尚未填写角色描述"}
 						</p>
 						<div className="mt-auto flex flex-wrap items-center gap-2 pt-3 text-[11px] text-muted-foreground">
-							<span className="ops-agent-kind-pill">{agent.connector?.connectorId === "pi" ? "Pi" : agent.connector?.connectorId ?? "命令"}</span>
+							<span className="ops-agent-kind-pill">{agent.builtinId === "wiki" ? "系统 · Pi" : agent.connector?.connectorId === "pi" ? "Pi" : agent.connector?.connectorId ?? "命令"}</span>
 							<span>{agent.enabled !== false ? "可用" : "已停用"}</span>
 							{probes[agent.name] ? <span>{probeSummary(probes[agent.name])}</span> : null}
 						</div>
@@ -633,16 +634,14 @@ export function AgentsPane() {
 
 	return (
 		<div className="ops-page flex h-full flex-col">
-			<header className="ops-page-header ops-agents-header">
-				<div>
-					<h1 className="ops-page-title">智能体</h1>
-					<p className="ops-page-subtitle">管理协作角色、连接方式与运行状态</p>
-				</div>
-				<Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
+			<PageHeader
+				title="智能体"
+				description="管理协作角色、连接方式与运行状态。"
+				actions={<Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
 					<PlusIcon className="size-4" />
 					添加智能体
-				</Button>
-			</header>
+				</Button>}
+			/>
 			<div className="ops-page-scroll flex-1 overflow-y-auto">
 				<div className="mx-auto w-full max-w-[1180px] px-7 pb-10">
 					<div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 py-4">
@@ -682,30 +681,30 @@ export function AgentsPane() {
 						<section className="flex flex-col gap-9">
 							<div className="flex flex-col gap-3">
 								<div className="flex items-center justify-between gap-4">
-									<div className="flex items-center gap-2"><h3 className="text-sm font-medium">Worker（内置）</h3>
-									<Badge variant="secondary">{builtinWorkers.length}</Badge>
-									</div><span className="text-xs text-muted-foreground">随平台提供或由 Pi 衍生</span>
+									<div className="flex items-center gap-2"><h3 className="text-sm font-medium">本地 Pi Worker</h3>
+									<Badge variant="secondary">{localPiWorkers.length}</Badge>
+									</div><span className="text-xs text-muted-foreground">由本地 Pi 运行，可自由创建</span>
 								</div>
-								{visibleBuiltinWorkers.length > 0 ? (
+								{visibleLocalPiWorkers.length > 0 ? (
 									<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 min-[1500px]:grid-cols-3">
-										{visibleBuiltinWorkers.map(renderAgentCard)}
+										{visibleLocalPiWorkers.map(renderAgentCard)}
 									</div>
 								) : !normalizedQuery ? (
-									<p className="text-sm text-muted-foreground">暂无内置 Worker。</p>
+									<p className="text-sm text-muted-foreground">暂无本地 Pi Worker。</p>
 								) : null}
 							</div>
 							<div className="flex flex-col gap-3">
 								<div className="flex items-center justify-between gap-4">
-									<div className="flex items-center gap-2"><h3 className="text-sm font-medium">Worker（第三方）</h3>
-									<Badge variant="secondary">{thirdPartyWorkers.length}</Badge>
+									<div className="flex items-center gap-2"><h3 className="text-sm font-medium">外部 Connector Worker</h3>
+									<Badge variant="secondary">{connectorWorkers.length}</Badge>
 									</div><span className="text-xs text-muted-foreground">通过连接插件添加，默认归入此处</span>
 								</div>
-								{visibleThirdPartyWorkers.length > 0 ? (
+								{visibleConnectorWorkers.length > 0 ? (
 									<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 min-[1500px]:grid-cols-3">
-										{visibleThirdPartyWorkers.map(renderAgentCard)}
+										{visibleConnectorWorkers.map(renderAgentCard)}
 									</div>
 								) : !normalizedQuery ? (
-									<p className="text-sm text-muted-foreground">暂无第三方 Worker，点击右上角添加。</p>
+									<p className="text-sm text-muted-foreground">暂无外部 Connector Worker，点击右上角添加。</p>
 								) : null}
 							</div>
 						</section>

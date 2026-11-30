@@ -1,5 +1,6 @@
 /* 速记页与全局捕获共用；颜色全部来自现有主题 token，不新增品牌色。 */
 .memos-app {
+  --page-header-gutter: 26px;
   --mf-paper: var(--card);
   --mf-canvas: var(--background);
   --mf-line: var(--border);
@@ -28,36 +29,6 @@
   width: min(760px, 100%);
   margin: 0 auto;
   padding: 22px 26px 120px;
-}
-
-.memos-header {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 0 26px;
-  min-height: 70px;
-  border-bottom: 1px solid var(--mf-line);
-  background: var(--mf-canvas);
-}
-
-.memos-heading {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-
-.memos-heading h1 {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 620;
-  letter-spacing: -0.01em;
-}
-
-.memos-heading span {
-  font-size: 11px;
-  color: var(--mf-muted);
-  white-space: nowrap;
 }
 
 .memos-tools {
@@ -511,7 +482,7 @@
 .memo-capture-actions { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
 
 @media (max-width: 860px) {
-  .memos-header { flex-wrap: wrap; padding: 12px 16px; min-height: 0; }
+  .memos-app { --page-header-gutter: 16px; }
   .memos-tools { width: 100%; margin-left: 0; }
   .memos-search { flex: 1; width: auto; }
   .memos-filters { padding: 10px 16px 0; }
@@ -530,7 +501,6 @@
 @media (max-width: 520px) {
   /* 极窄屏优先保证输入与按钮，不被快捷键说明挤成三行。 */
   .memo-composer-hint { display: none; }
-  .memos-heading h1 { font-size: 17px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

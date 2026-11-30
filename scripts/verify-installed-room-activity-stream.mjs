@@ -6,6 +6,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { mkdtemp } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { registerCodexFixture, registerPiWorkerFixture } from './installed-worker-fixture.mjs';
 
 const cli = process.argv[2];
 const mode = process.argv[3] ?? 'verify';
@@ -62,6 +63,8 @@ let started = false;
 try {
   await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
   started = true;
+  await registerPiWorkerFixture(base);
+  await registerCodexFixture(base);
   const catalog = await ok('GET', '/api/providers/custom');
   await ok('PUT', '/api/providers/custom/fixture', { expectedRevision: catalog.revision, name: 'Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', models: [{ id: 'fixture-model' }] });
   await ok('POST', '/api/providers/fixture/key', { apiKey: 'fixture-only' });

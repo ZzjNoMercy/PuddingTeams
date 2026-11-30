@@ -5,6 +5,7 @@ import {createServer} from 'node:http';
 import {mkdir,mkdtemp,readFile,writeFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {registerPiWorkerFixture} from './installed-worker-fixture.mjs';
 const cli=process.argv[2],mode=process.argv[3]??'verify';
 if(!cli||!path.isAbsolute(cli)||!['verify','browser-hold'].includes(mode))throw new Error('Usage: node scripts/verify-installed-native-conversation.mjs /absolute/cli [verify|browser-hold]');
 const run=promisify(execFile),home=await mkdtemp('/private/tmp/puddingteams-p3-native-');
@@ -47,6 +48,7 @@ let started=false;
 try{
  await mkdir(path.join(home,'state'),{recursive:true});await writeFile(path.join(home,'state','worker-input-queue.json'),'obsolete queue: must not parse or replay');
  await run(cli,['start','--port',String(port)],{env,timeout:30000});started=true;
+ await registerPiWorkerFixture(base);
  assert.equal((await ok('GET','/api/diagnostics/legacy-data')).files.length,1);
  assert.equal(await readFile(path.join(home,'state','worker-input-queue.json'),'utf8'),'obsolete queue: must not parse or replay');
  const catalog=await ok('GET','/api/providers/custom');await ok('PUT','/api/providers/custom/fixture',{expectedRevision:catalog.revision,name:'Fixture',baseUrl:`http://127.0.0.1:${mockPort}/v1`,api:'openai-completions',models:[{id:'manager-model'},{id:'worker-model'}]});await ok('POST','/api/providers/fixture/key',{apiKey:'fixture-only'});

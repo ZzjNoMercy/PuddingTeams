@@ -30,6 +30,7 @@ import {
   Newspaper,
   FileUp,
 } from "lucide-react";
+import { PageHeader } from "@/components/page-header";
 import { SectionTopbar } from "@/components/section-topbar";
 import {
   Dialog,
@@ -296,12 +297,10 @@ export function ReadLaterApp() {
       {!focus && (
         <>
           <SectionTopbar title="稍后读" />
-          <header className="rl-header">
-            <div>
-              <h1>稍后读</h1>
-              <p>先收下值得读的内容，再慢慢消化。</p>
-            </div>
-            <div className="rl-actions">
+          <PageHeader
+            title="稍后读"
+            description="先收下值得读的内容，再慢慢消化。"
+            actions={<div className="rl-actions">
               <button className="rl-button" onClick={() => setDialog("jobs")}>
                 采集任务
               </button>
@@ -328,8 +327,8 @@ export function ReadLaterApp() {
                 <Plus size={15} />
                 收藏链接
               </button>
-            </div>
-          </header>
+            </div>}
+          />
         </>
       )}
       {(actionError || notice) && (

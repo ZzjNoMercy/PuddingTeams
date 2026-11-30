@@ -1,4 +1,5 @@
 .rl-app {
+  --page-header-gutter: 28px;
   --rl-paper: #fff;
   --rl-canvas: #f9fbfc;
   --rl-soft: #f2f7f8;
@@ -48,24 +49,6 @@
 .rl-app a {
   color: var(--rl-accent);
 }
-.rl-header {
-  padding: 23px 28px 20px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border-bottom: 1px solid var(--rl-line);
-}
-.rl-header h1 {
-  font-size: 22px;
-  font-weight: 550;
-  letter-spacing: -0.6px;
-  margin: 0 0 7px;
-}
-.rl-header p {
-  font-size: 12px;
-  color: var(--rl-muted);
-  margin: 0;
-}
 .rl-actions {
   display: flex;
   align-items: center;
@@ -85,16 +68,6 @@
 }
 .rl-button:hover:not(:disabled) {
   background: var(--rl-soft);
-}
-.rl-header .rl-button {
-  height: 40px;
-  flex-shrink: 0;
-  padding-block: 0;
-  line-height: 20px;
-}
-.rl-header .rl-button-icon {
-  width: 40px;
-  padding-inline: 0;
 }
 .rl-primary {
   background: var(--rl-accent);
@@ -749,8 +722,8 @@
   .rl-editor {
     padding: 30px 28px;
   }
-  .rl-header {
-    padding: 18px 22px;
+  .rl-app {
+    --page-header-gutter: 22px;
   }
   .rl-reader-footer {
     padding: 12px;
@@ -765,11 +738,8 @@
   }
 }
 @media (max-width: 750px) {
-  .rl-header h1 {
-    font-size: 18px;
-  }
-  .rl-header p {
-    display: none;
+  .rl-app {
+    --page-header-gutter: 16px;
   }
   .rl-layout:not(.rl-show-detail) .rl-inbox {
     width: 100%;
@@ -816,9 +786,6 @@
   }
   .rl-focus .rl-mobile-back {
     display: none;
-  }
-  .rl-header {
-    padding: 16px;
   }
   .rl-dialog {
     max-height: 90dvh;

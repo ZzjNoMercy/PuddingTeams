@@ -4,6 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { registerPiWorkerFixture } from './installed-worker-fixture.mjs';
 
 const cli = process.argv[2];
 if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-agent-enable-revision.mjs /absolute/path/to/puddingteams');
@@ -37,6 +38,7 @@ let started = false;
 try {
   await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
   started = true;
+  await registerPiWorkerFixture(base);
   const original = await readAgent();
   assert.equal(original.enabled, true);
   const disabled = await request('PUT', '/api/agents/pi-b/enabled', { enabled: false, expectedRevision: original.extensionRevision });

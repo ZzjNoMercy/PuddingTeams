@@ -383,7 +383,7 @@ export function KnowledgeConnectWizard() {
 					<Link href="/knowledge" className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
 						<ArrowLeftIcon size={12} />知识库
 					</Link>
-					<h1 className="mt-0.5 text-2xl font-medium tracking-tight">接入知识库</h1>
+					<h1 className="mt-0.5 text-[26px] font-[550] leading-[1.2] tracking-[-0.02em]">接入知识库</h1>
 				</div>
 			</header>
 			<div className="min-h-0 flex-1 overflow-y-auto">

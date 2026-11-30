@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { copyFile, mkdir, open, readFile, realpath, writeFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, writeFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { CredentialsStore } from "./credentials.js";
 import { spawnWorker } from "../agent-runtime/transport/spawn.js";
@@ -419,48 +419,6 @@ export const DEFAULT_TEAMS: AgentConfig[] = [
 		enabled: true, extensionRevision: 1, runConfigRevision: 1,
 		responsibility: { domain: "知识库管理", owns: ["知识检索与证据问答", "知识库素材整理与变更候选"], excludes: ["自行批准或写入正式知识库"], escalateWhen: ["来源冲突或同名实体无法判定"] },
 	},
-	{
-		// 首装内置 Designer：继承平台默认模型，不烤入开发机上的 provider、
-		// skills 或 systemPrompt，确保换一台电脑也能安全创建并继续配置。
-		name: "pi-b",
-		displayName: "Designer",
-		description: "负责UI/UX设计和PPT制作",
-		connector: {
-			extensionId: "pi",
-			connectorId: "pi",
-			transport: "sdk",
-			config: {},
-		},
-		enabled: true,
-		extensionRevision: 1,
-	},
-	{
-		// 第一方双宿主 Connector 随发行物预置；这里只创建可见 Worker 实例，
-		// 上游 CLI/登录态仍由每台电脑独立探测和配置。
-		name: "claude-code",
-		description: "Anthropic Claude Code CLI worker（spawn + stream-json 流式）",
-		connector: {
-			extensionId: "claude-code",
-			connectorId: "claude-code",
-			transport: "spawn",
-			config: {},
-		},
-		enabled: true,
-		extensionRevision: 1,
-	},
-	{
-		name: "codex",
-		description: "OpenAI Codex CLI worker（spawn + JSONL 流式）",
-		connector: {
-			extensionId: "codex",
-			connectorId: "codex",
-			transport: "spawn",
-			config: {},
-		},
-		enabled: true,
-		extensionRevision: 1,
-	},
-
 ];
 
 // ---- avatars (§11) ----
@@ -617,18 +575,7 @@ export class TeamsStore {
 		this.defaultCwdSnapshot = await realpath(path.resolve(this.cwd));
 		await this.workspaces.init();
 		if (!existsSync(this.agentsFile)) {
-			const defaults = structuredClone(DEFAULT_TEAMS);
-			const designerAvatar = this.dirs.bundledAssets
-				? path.join(this.dirs.bundledAssets, "pi-b.webp")
-				: undefined;
-			if (designerAvatar && existsSync(designerAvatar)) {
-				const fileName = "pi-b.webp";
-				await mkdir(path.join(this.dirs.assets, "avatars"), { recursive: true });
-				await copyFile(designerAvatar, path.join(this.dirs.assets, "avatars", fileName));
-				const designer = defaults.find((agent) => agent.name === "pi-b");
-				if (designer) designer.avatar = fileName;
-			}
-			await this.writeAgents(defaults, []);
+			await this.writeAgents(structuredClone(DEFAULT_TEAMS), []);
 		}
 		const agents = await this.loadAgentsFile();
 		if (!agents.some((agent) => agent.builtinId === "wiki") && !this.retiredAgentIds.has("wiki")) {

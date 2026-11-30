@@ -26,7 +26,7 @@ test("WorkspaceStore：canonical path 去重，Window 只引用 workspaceId", as
 
 	const window = await store.createWindow({
 		type: "direct",
-		members: ["codex"],
+		members: ["alpha"],
 		workspaceId: first.id,
 		sessionId: "sess-1",
 	});

@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { NavRail } from "@/components/chat/nav-rail";
 import { DesktopTitlebar } from "@/components/desktop-titlebar";
 import { SectionTopbar } from "@/components/section-topbar";
+import { PageHeader } from "@/components/page-header";
 import { AppearanceSettings } from "@/components/settings/appearance-settings";
 import { HarnessSettingsPanel, type HarnessTab } from "@/components/settings/harness-settings";
 import { ProviderSettings } from "@/components/settings/provider-settings";
@@ -42,9 +43,7 @@ function SettingsPageContent() {
 	const selectHarnessTab = (next: HarnessTab) => router.push(next === "search" ? "/settings?section=harness" : `/settings?section=harness&sub=${next}`);
 	return (
 		<div className="settings-route-panel">
-			<header className="settings-header">
-				<div><h1 className="settings-title">设置</h1><p className="settings-description">调整你的界面偏好与平台运行方式。</p></div>
-			</header>
+			<PageHeader title="设置" description="调整你的界面偏好与平台运行方式。" />
 			<div className="settings-body">
 				<nav className="settings-nav" aria-label="设置分类">
 					{sections.map((item) => <button key={item.id} type="button" className="settings-nav-item" data-active={section === item.id ? "true" : "false"} aria-current={section === item.id ? "page" : undefined} onClick={() => selectSection(item.id)}>{item.title}</button>)}

@@ -36,6 +36,7 @@ const teams = new TeamsStore({
 	managedWorkspaces: path.join(home, "workspaces", "managed"),
 }, path.join(home, "workspaces", "unscoped"), 900_000, credentials);
 await teams.init();
+await teams.upsertAgent({ name: "pi-b", description: "Pi fixture", connector: { extensionId: "pi", connectorId: "pi", transport: "sdk", config: {} }, enabled: true });
 const settings = new ProductSettingsStore(path.join(home, "config"));
 await settings.setDeveloperMode(true);
 const registry = new ExtensionRegistry(path.join(home, "extensions"), new ExtensionCatalog(), new DriverRegistry());

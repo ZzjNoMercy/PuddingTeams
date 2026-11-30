@@ -500,7 +500,7 @@ export function AgentConfigPage({ name }: { name: string }) {
 					</Button>
 					<div className="min-w-0">
 						<h1>{agentDisplayName(agent)}</h1>
-						<p>{piMode ? "配置模型、提示词与可用能力" : "接入、能力与运行状态"}</p>
+						<p>{piMode ? "配置模型、提示词与可用能力。" : "接入、能力与运行状态。"}</p>
 					</div>
 				</div>
 				<div className="agent-config-actions">

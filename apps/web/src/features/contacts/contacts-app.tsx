@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeftIcon, ArrowUpRightIcon, ChevronDownIcon, FileTextIcon, LibraryIcon, MapPinIcon, PlusIcon, RefreshCwIcon, SearchIcon, ShieldCheckIcon, UsersIcon, NetworkIcon, ListIcon } from "lucide-react";
+import { PageHeader } from "@/components/page-header";
 import { SectionTopbar } from "@/components/section-topbar";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { listKnowledgeBindings, setInteractionStatus, type InteractionStatusValue, type KnowledgeBindingSummary } from "@/lib/api";
@@ -131,7 +132,11 @@ export function ContactsApp() {
   {relationStatus(item) === "unknown" && <span className={styles.statusUnknown}>往来日期或状态未确认</span>}
  </div>;
  return <><SectionTopbar title="通讯录" /><section className={styles.page} aria-label="个人通讯录">
-  <header className={styles.heading}><div><div className={styles.eyebrow}>PEOPLE & CONNECTIONS</div><h1>通讯录</h1><p>从认识一个人，到记住你们一起做过的事。</p></div><div className={styles.actions}><button aria-label="选择通讯录资料来源" onClick={() => setSourceDialog(true)}><LibraryIcon size={15} />{selected?.name ?? "选择人脉知识库"}<ChevronDownIcon size={13} /></button><button aria-label="刷新通讯录" onClick={refresh} disabled={loading}><RefreshCwIcon size={15} /></button></div></header>
+  <PageHeader
+   title="通讯录"
+   description="从认识一个人，到记住你们一起做过的事。"
+   actions={<div className={styles.headerActions}><button aria-label="选择通讯录资料来源" onClick={() => setSourceDialog(true)}><LibraryIcon size={15} />{selected?.name ?? "选择人脉知识库"}<ChevronDownIcon size={13} /></button><button aria-label="刷新通讯录" onClick={refresh} disabled={loading}><RefreshCwIcon size={15} /></button></div>}
+  />
   <div className={styles.notice}><ShieldCheckIcon size={15} /><span>人物资料来自 Wiki 当前可访问版本</span>{vault && <button onClick={() => setCuratorOpen(true)} disabled={!selected}><PlusIcon size={13} />整理人物资料</button>}</div>
   <div className={styles.viewBar}><div className={styles.viewSwitch} aria-label="通讯录视图"><button aria-pressed={!graphMode} onClick={() => navigate(vault, requestedPerson, tab, "list")}><ListIcon size={15} />列表</button><button aria-pressed={graphMode} onClick={() => navigate(vault, "", "overview", "graph")}><NetworkIcon size={15} />人脉图谱</button></div><span>{graphMode ? "点击连线，查看两人的共同往来" : "人物档案与往来记录"}</span></div>
   {bindingsError || error ? <div className={styles.empty} role="alert"><h2>通讯录暂时不可用</h2><p>{bindingsError || error}</p><button onClick={refresh}>重试读取</button><button onClick={() => setSourceDialog(true)}>更换资料来源</button></div> : !vault ? <div className={styles.empty}><UsersIcon size={38} /><h2>把人脉知识库连接到通讯录</h2><p>选择已初始化的人脉知识库。没有人物笔记时，会显示空通讯录。</p><button className={styles.primary} onClick={() => setSourceDialog(true)}>选择资料来源</button><Link href="/knowledge/connect">接入本地 Wiki <ArrowUpRightIcon size={13} /></Link></div> : !currentData ? <div className={styles.empty} role="status">正在读取人物资料…</div> : currentData.total === 0 ? <div className={styles.empty}><UsersIcon size={38} /><h2>人脉知识库已连接，还没有人物资料</h2><p>录入你提供的姓名、认识经过或往来素材，整理为人物笔记。审核发布后，这里会显示人物档案。</p><button className={styles.primary} onClick={() => setCuratorOpen(true)} disabled={!selected}>整理第一位人物资料</button><Link href={wikiHref}>查看人脉知识库 <ArrowUpRightIcon size={13} /></Link></div> : <div className={styles.layout} data-person-open={Boolean(requestedPerson)} data-view={graphMode ? "graph" : "list"}>

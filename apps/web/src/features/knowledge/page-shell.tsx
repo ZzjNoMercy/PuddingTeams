@@ -21,7 +21,7 @@ export function KnowledgePageShell({ title, back, actions, layout = "centered", 
 }) {
 	return (
 		<div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-			<header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-6 py-4">
+			<header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-6 pb-[18px] pt-5">
 				<div className="flex min-w-0 items-center gap-2">
 					{back ? (
 						<Link
@@ -32,7 +32,7 @@ export function KnowledgePageShell({ title, back, actions, layout = "centered", 
 							<ArrowLeftIcon size={18} aria-hidden="true" />
 						</Link>
 					) : null}
-					<h1 className="truncate text-2xl font-medium tracking-tight">{title}</h1>
+					<h1 className="truncate text-[26px] font-[550] leading-[1.2] tracking-[-0.02em]">{title}</h1>
 				</div>
 				{actions ? <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">{actions}</div> : null}
 			</header>

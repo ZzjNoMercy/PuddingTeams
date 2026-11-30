@@ -1018,6 +1018,7 @@ test("重建后从 transcript system 增量回放渐进激活的工具（§3.3.7
 test("started已持久但房间绑定未更新时，重启续聊从执行账本恢复最新合法Worker", async () => {
 	const { teams, drivers, runtime, dir, sessions } = await makeStack();
 	const agent = await teams.upsertAgent({ name: "resume-worker", description: "resume", invoke: { type: "command", command: "echo", runArgs: [] } });
+	await teams.upsertAgent({ name: "pi-b", description: "Pi fixture", connector: { extensionId: "pi", connectorId: "pi", transport: "sdk", config: {} }, enabled: true });
 	const window = await teams.createWindow({ type: "direct", members: [agent.name], sessionId: "resume-chat" });
 	let handle = "worker-first";
 	const driver: AgentDriver = {

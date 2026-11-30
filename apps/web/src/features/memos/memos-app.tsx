@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { InboxIcon, Layers3Icon, LoaderCircleIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
+import { PageHeader } from "@/components/page-header";
 import { SectionTopbar } from "@/components/section-topbar";
 import { Button } from "@/components/ui/button";
 import {
@@ -273,17 +274,15 @@ export function MemosApp() {
 					? { title: "还没有整理过的速记", body: "整理完成后会归到这里，正文不会被删除。" }
 					: filter === "promoting"
 						? { title: "没有进行中的整理", body: "勾选未整理的速记，就能提交给知识库整理。" }
-						: { title: "收件箱是空的", body: "随手记一句，攒一攒再整理。" };
+						: { title: "收件箱是空的", body: "写下第一条，收件箱会从这里开始积累。" };
 
 	return (
 		<div className="memos-app">
 			<SectionTopbar title="速记" />
-			<header className="memos-header">
-				<div className="memos-heading">
-					<h1>速记</h1>
-					<span>{list ? `${counts.unorganized} 条待整理` : "整理前先记下来"}</span>
-				</div>
-				<div className="memos-tools">
+			<PageHeader
+				title="速记"
+				description="随手记一句，攒一攒再整理。"
+				actions={<div className="memos-tools">
 					<div className="memos-search">
 						<SearchIcon className="size-3.5 shrink-0" aria-hidden="true" />
 						<input
@@ -303,8 +302,8 @@ export function MemosApp() {
 						<PlusIcon aria-hidden="true" />
 						新建速记
 					</Button>
-				</div>
-			</header>
+				</div>}
+			/>
 
 			<div className="memos-filters" role="group" aria-label="速记状态">
 				{FILTERS.map((item) => (

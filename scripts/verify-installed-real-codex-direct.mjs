@@ -5,6 +5,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { mkdtemp } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { registerCodexFixture } from './installed-worker-fixture.mjs';
 
 // Real first-party Codex Connector rehearsal. The Teams Home and workspace are
 // isolated; Codex uses the operator's existing login without copying auth files.
@@ -49,8 +50,9 @@ let started = false;
 try {
   await run(cli, ['start', '--port', String(port)], { cwd: workspace, env, timeout: 30_000 });
   started = true;
+  await registerCodexFixture(base);
   const codex = (await ok('GET', '/api/agents')).agents.find((agent) => agent.name === 'codex');
-  assert.ok(codex?.enabled, 'bundled Codex Worker must be enabled');
+  assert.ok(codex?.enabled, 'Codex fixture Worker must be enabled');
   assert.equal(codex.connector?.connectorId, 'codex');
   const options = (await ok('GET', '/api/agents/codex/connector/config-options/model')).options;
   assert.ok(Array.isArray(options) && options.length > 0, 'Codex must report account-available models');

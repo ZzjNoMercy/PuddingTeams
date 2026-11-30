@@ -6,6 +6,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { mkdtemp } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { registerPiWorkerFixture } from './installed-worker-fixture.mjs';
 
 const cli = process.argv[2];
 const mode = process.argv[3] ?? 'verify';
@@ -59,8 +60,8 @@ const model = createServer(async (req, res) => {
   toolSurfaces.push(names);
   const delegate = names.includes('delegation') ? 'delegation' : undefined;
   const ping = names.find((name) => name.includes('ping'));
-  const secondPrompt = JSON.stringify(body.messages ?? []).includes('再次委托 Designer');
-  const thirdPrompt = JSON.stringify(body.messages ?? []).includes('第三次委托 Designer');
+  const secondPrompt = JSON.stringify(body.messages ?? []).includes('再次委托 Pi Worker');
+  const thirdPrompt = JSON.stringify(body.messages ?? []).includes('第三次委托 Pi Worker');
   const tool = delegate && managerDelegations < (thirdPrompt ? 3 : secondPrompt ? 2 : 1)
     ? delegate
     : ping && workerToolCalls < managerDelegations ? ping : undefined;
@@ -102,6 +103,7 @@ let started = false;
 try {
   await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
   started = true;
+  await registerPiWorkerFixture(base);
   const agents = (await ok('GET', '/api/agents')).agents;
   const worker = agents.find((agent) => agent.name === 'pi-b');
   assert.ok(worker);
@@ -117,12 +119,12 @@ try {
   assert.ok(solo);
   const room = (await ok('GET', `/api/rooms/${solo.id}`)).room;
   await ok('POST', `/api/sessions/${room.activeSession}/model`, { model: 'fixture/fixture-model' });
-  await ok('POST', `/api/sessions/${room.activeSession}/messages`, { content: '请委托 Designer 调用 Docs MCP 工具。' });
+  await ok('POST', `/api/sessions/${room.activeSession}/messages`, { content: '请委托 Pi Worker 调用 Docs MCP 工具。' });
   await waitFor(() => mcpSeen.some((entry) => entry.method === 'tools/call' && entry.token === 'Bearer old-token'), 'Pi Worker MCP tool call');
   await waitFor(async () => (await ok('GET', `/api/sessions/${room.activeSession}/messages`)).messages.some((message) => message.role === 'assistant' && JSON.stringify(message.content).includes('Manager 收到 Pi Worker 结果')), 'first Manager reply');
   const changed = await ok('PUT', '/api/extensions/mcp/servers/fixture-docs', { displayName: 'Fixture Docs', definition: { url: `http://127.0.0.1:${mcpPort}/mcp`, headers: { Authorization: 'Bearer ${API_TOKEN}' } }, secrets: { API_TOKEN: 'new-token' } });
   assert.ok(changed);
-  await ok('POST', `/api/sessions/${room.activeSession}/messages`, { content: '再次委托 Designer 调用 Docs MCP 工具。' });
+  await ok('POST', `/api/sessions/${room.activeSession}/messages`, { content: '再次委托 Pi Worker 调用 Docs MCP 工具。' });
   await waitFor(() => mcpSeen.some((entry) => entry.method === 'tools/call' && entry.token === 'Bearer new-token'), 'new Pi Worker MCP tool call');
   assert.ok(toolSurfaces.some((names) => names.includes('delegation')));
   assert.ok(toolSurfaces.some((names) => names.some((name) => name.includes('ping'))));

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { PageHeader } from "@/components/page-header";
 import { SectionTopbar } from "@/components/section-topbar";
 import {
 	AlertTriangleIcon,
@@ -83,129 +84,130 @@ function KnowledgeHomeView({ bindings, scanStates, onRefresh, onCreateVault }: {
 		!needle || `${item.name}\n${item.description}`.toLowerCase().includes(needle));
 
 	return (
-		<div className="knowledge-home">
-			<div className="knowledge-home-heading">
-				<div>
-					<p className="knowledge-home-eyebrow">YOUR KNOWLEDGE, YOUR STRUCTURE</p>
-					<h1>你的资料，各得其所。</h1>
-					<p>为不同的生活、研究和项目建立独立知识库，让每份资料有自己的结构。</p>
-				</div>
-				<div className="flex flex-wrap items-center gap-2">
-					<Link href="/knowledge?tasks=1" className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted" title="查看所有知识库的编译任务">
-						<ClipboardCheckIcon size={15} />编译任务中心
-					</Link>
-					<Link href="/knowledge/review" className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted" title={reviewError ? "审核数量暂不可用，仍可进入审核中心" : "审核所有知识库的待发布修改"}>
-						<ClipboardCheckIcon size={15} />审核中心
-						{pendingCount !== null && pendingCount > 0 ? <span className="rounded bg-muted px-1.5 text-xs" aria-label={`${pendingCount} 项待审核`}>{pendingCount}</span> : null}
-					</Link>
-					<button type="button" className="rounded border border-border px-3 py-2 text-sm hover:bg-muted" onClick={() => window.dispatchEvent(new Event(MEMORY_SETUP_EVENT))}>长期记忆设置</button>
-					<Link href="/knowledge/connect" className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted">
-						<FolderOpenIcon size={15} />接入本地 Wiki
-					</Link>
-					<button
-						type="button"
-						onClick={onCreateVault}
-						className="flex items-center gap-1.5 rounded bg-primary px-3 py-2 text-sm text-primary-foreground"
-					>
-						<PlusIcon size={15} />创建知识库
-					</button>
-				</div>
+		<>
+			<div className="knowledge-home-head">
+				<PageHeader
+					title="知识库"
+					description="为不同的生活、研究和项目建立独立知识库，让每份资料各得其所。"
+					actions={<div className="flex flex-wrap items-center justify-end gap-2">
+						<Link href="/knowledge?tasks=1" className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted" title="查看所有知识库的编译任务">
+							<ClipboardCheckIcon size={15} />编译任务中心
+						</Link>
+						<Link href="/knowledge/review" className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted" title={reviewError ? "审核数量暂不可用，仍可进入审核中心" : "审核所有知识库的待发布修改"}>
+							<ClipboardCheckIcon size={15} />审核中心
+							{pendingCount !== null && pendingCount > 0 ? <span className="rounded bg-muted px-1.5 text-xs" aria-label={`${pendingCount} 项待审核`}>{pendingCount}</span> : null}
+						</Link>
+						<button type="button" className="rounded border border-border px-3 py-2 text-sm hover:bg-muted" onClick={() => window.dispatchEvent(new Event(MEMORY_SETUP_EVENT))}>长期记忆设置</button>
+						<Link href="/knowledge/connect" className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted">
+							<FolderOpenIcon size={15} />接入本地 Wiki
+						</Link>
+						<button
+							type="button"
+							onClick={onCreateVault}
+							className="flex items-center gap-1.5 rounded bg-primary px-3 py-2 text-sm text-primary-foreground"
+						>
+							<PlusIcon size={15} />创建知识库
+						</button>
+					</div>}
+				/>
 			</div>
 
-			<div className="knowledge-home-toolbar">
-				<div>
+			<div className="knowledge-home">
+				<div className="knowledge-home-toolbar">
+					<div>
+						<div className="flex items-center gap-2">
+							<h2>全部知识库</h2>
+							<span className="knowledge-home-count">{bindings ? bindings.length : "…"}</span>
+						</div>
+						<p>Wiki 的编译结果在正式发布前审核。</p>
+					</div>
 					<div className="flex items-center gap-2">
-						<h2>全部知识库</h2>
-						<span className="knowledge-home-count">{bindings ? bindings.length : "…"}</span>
-					</div>
-					<p>Wiki 的编译结果在正式发布前审核。</p>
-				</div>
-				<div className="flex items-center gap-2">
-					<div className="knowledge-home-search">
-						<SearchIcon size={14} />
-						<input
-							aria-label="搜索知识库"
-							value={homeQuery}
-							onChange={(event) => setHomeQuery(event.target.value)}
-							placeholder="搜索名称或描述"
-							spellCheck={false}
-						/>
-					</div>
-					<button type="button" onClick={onRefresh} className="rounded border border-border p-2 hover:bg-muted" aria-label="刷新知识库列表">
-						<RefreshCwIcon size={16} />
-					</button>
-				</div>
-			</div>
-
-			{!bindings ? (
-				<p className="py-10 text-sm text-muted-foreground">正在加载…</p>
-			) : (
-				<>
-					<div className="knowledge-vault-grid">
-						{filtered.map((item) => {
-							const scanState = scanStates[item.id];
-							const offline = item.availability !== "available";
-							const tone = vaultTone(item);
-							const Icon = vaultIcon(item);
-							return (
-								<Link
-									key={item.id}
-									href={`/knowledge?vault=${encodeURIComponent(item.id)}`}
-									aria-label={`打开 ${item.name} 知识库`}
-									className="knowledge-vault-card"
-								>
-									<div className="flex items-start justify-between">
-										<span className="knowledge-vault-icon" data-tone={tone}><Icon size={22} /></span>
-										<ArrowUpRightIcon size={16} className="text-muted-foreground" />
-									</div>
-									<h2>{item.name}</h2>
-									<p className="knowledge-vault-desc">{item.description}</p>
-									{offline || scanState?.failed ? (
-										<div className="knowledge-vault-badges">
-											{offline ? (
-												<span className="knowledge-vault-state">离线</span>
-											) : scanState?.failed ? (
-												<span className="knowledge-vault-state" data-tone="warn"><AlertTriangleIcon size={11} />扫描失败</span>
-											) : null}
-										</div>
-									) : null}
-									<div className="knowledge-vault-footer">
-										<span>
-											{offline ? "目录离线，无法扫描"
-												: scanState?.failed ? "笔记数不可用"
-												: scanState ? `${scanState.notes ?? 0} 篇笔记`
-												: "…"}
-										</span>
-										{!offline && !scanState?.failed && scanState?.scannedAt ? (
-											<span>最近扫描 {formatScannedAt(scanState.scannedAt)}</span>
-										) : null}
-									</div>
-								</Link>
-							);
-						})}
-						<button type="button" onClick={onCreateVault} className="knowledge-vault-create">
-							<span><PlusIcon size={18} /></span>
-							<strong>新的空间，新的可能</strong>
-							<p>选择结构，写下它的用途。</p>
+						<div className="knowledge-home-search">
+							<SearchIcon size={14} />
+							<input
+								aria-label="搜索知识库"
+								value={homeQuery}
+								onChange={(event) => setHomeQuery(event.target.value)}
+								placeholder="搜索名称或描述"
+								spellCheck={false}
+							/>
+						</div>
+						<button type="button" onClick={onRefresh} className="rounded border border-border p-2 hover:bg-muted" aria-label="刷新知识库列表">
+							<RefreshCwIcon size={16} />
 						</button>
 					</div>
-					{bindings.length > 0 && filtered.length === 0 ? (
-						<p className="mt-3 text-xs text-muted-foreground">没有名称或描述匹配「{homeQuery.trim()}」的知识库。</p>
-					) : null}
-				</>
-			)}
-
-			<div className="knowledge-schema-intro">
-				<span className="knowledge-schema-symbol"><LayersIcon size={22} /></span>
-				<div>
-					<h3>一个知识库，一套合适的资料结构</h3>
-					<p>资料结构定义笔记类型、字段与目录。已有 Markdown 也可以逐步映射。</p>
 				</div>
-				<Link href="/knowledge/schema" className="ml-auto flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted">
-					查看内置资料结构
-				</Link>
+
+				{!bindings ? (
+					<p className="py-10 text-sm text-muted-foreground">正在加载…</p>
+				) : (
+					<>
+						<div className="knowledge-vault-grid">
+							{filtered.map((item) => {
+								const scanState = scanStates[item.id];
+								const offline = item.availability !== "available";
+								const tone = vaultTone(item);
+								const Icon = vaultIcon(item);
+								return (
+									<Link
+										key={item.id}
+										href={`/knowledge?vault=${encodeURIComponent(item.id)}`}
+										aria-label={`打开 ${item.name} 知识库`}
+										className="knowledge-vault-card"
+									>
+										<div className="flex items-start justify-between">
+											<span className="knowledge-vault-icon" data-tone={tone}><Icon size={22} /></span>
+											<ArrowUpRightIcon size={16} className="text-muted-foreground" />
+										</div>
+										<h2>{item.name}</h2>
+										<p className="knowledge-vault-desc">{item.description}</p>
+										{offline || scanState?.failed ? (
+											<div className="knowledge-vault-badges">
+												{offline ? (
+													<span className="knowledge-vault-state">离线</span>
+												) : scanState?.failed ? (
+													<span className="knowledge-vault-state" data-tone="warn"><AlertTriangleIcon size={11} />扫描失败</span>
+												) : null}
+											</div>
+										) : null}
+										<div className="knowledge-vault-footer">
+											<span>
+												{offline ? "目录离线，无法扫描"
+													: scanState?.failed ? "笔记数不可用"
+													: scanState ? `${scanState.notes ?? 0} 篇笔记`
+													: "…"}
+											</span>
+											{!offline && !scanState?.failed && scanState?.scannedAt ? (
+												<span>最近扫描 {formatScannedAt(scanState.scannedAt)}</span>
+											) : null}
+										</div>
+									</Link>
+								);
+							})}
+							<button type="button" onClick={onCreateVault} className="knowledge-vault-create">
+								<span><PlusIcon size={18} /></span>
+								<strong>新的空间，新的可能</strong>
+								<p>选择结构，写下它的用途。</p>
+							</button>
+						</div>
+						{bindings.length > 0 && filtered.length === 0 ? (
+							<p className="mt-3 text-xs text-muted-foreground">没有名称或描述匹配「{homeQuery.trim()}」的知识库。</p>
+						) : null}
+					</>
+				)}
+
+				<div className="knowledge-schema-intro">
+					<span className="knowledge-schema-symbol"><LayersIcon size={22} /></span>
+					<div>
+						<h3>一个知识库，一套合适的资料结构</h3>
+						<p>资料结构定义笔记类型、字段与目录。已有 Markdown 也可以逐步映射。</p>
+					</div>
+					<Link href="/knowledge/schema" className="ml-auto flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted">
+						查看内置资料结构
+					</Link>
+				</div>
 			</div>
-		</div>
+		</>
 	);
 }
 
@@ -393,65 +395,63 @@ export function KnowledgeApp() {
 		/>
 		<div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
 			{selected && !tasksOpen ? (
-				<header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-6 py-4">
-					<div className="min-w-0 max-w-xl">
-						<h1 className="text-2xl font-medium tracking-tight">{selected.name}</h1>
-						{selected.description ? (
-							<p className="mt-1 text-sm leading-5 text-muted-foreground">{selected.description}</p>
-						) : null}
-					</div>
-					<div className="flex flex-wrap items-center justify-end gap-2">
-						<Link href={`/knowledge?vault=${encodeURIComponent(selected.id)}&tasks=1`} className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted">编译任务</Link>
-						<Link
-							href={`/knowledge/schema?vault=${encodeURIComponent(selected.id)}`}
-							className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted"
-						>
-							<LayersIcon size={15} />
-							结构
-						</Link>
-						<button
-							type="button"
-							onClick={editDescription}
-							className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted"
-						>
-							<PencilIcon size={15} />
-							编辑描述
-						</button>
-						{selected.availability === "available" ? (
-							<>
-								<Link
-									href={`/knowledge/review?vault=${encodeURIComponent(selected.id)}${requestedNote ? `&returnNote=${encodeURIComponent(requestedNote)}` : ""}`}
-									className="relative flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm"
-								>
-									<ClipboardCheckIcon size={15} />
-									发布审核
-									{pendingReviews && pendingReviews.key === selected.id && pendingReviews.count > 0 ? (
-										<span className="knowledge-status-badge">{pendingReviews.count} 待审</span>
-									) : null}
-								</Link>
-								<button
-									type="button"
-									onClick={() => setCuratorOpen(true)}
-									className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm"
-								>
-									<SparklesIcon size={15} />
-									添加资料
-								</button>
-							</>
-						) : null}
-						<button type="button" onClick={refreshAll} className="rounded border border-border p-2" aria-label="刷新知识库">
-							<RefreshCwIcon size={16} />
-						</button>
-						<button
-							type="button"
-							onClick={disconnect}
-							className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm text-destructive hover:bg-destructive/10"
-						>
-							<UnplugIcon size={15} />
-							移除绑定
-						</button>
-					</div>
-				</header>
+				<div className="knowledge-vault-head">
+					<PageHeader
+						title={selected.name}
+						description={selected.description || "管理这个知识库的资料、结构与发布。"}
+						actions={<div className="flex flex-wrap items-center justify-end gap-2">
+							<Link href={`/knowledge?vault=${encodeURIComponent(selected.id)}&tasks=1`} className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted">编译任务</Link>
+							<Link
+								href={`/knowledge/schema?vault=${encodeURIComponent(selected.id)}`}
+								className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted"
+							>
+								<LayersIcon size={15} />
+								结构
+							</Link>
+							<button
+								type="button"
+								onClick={editDescription}
+								className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm hover:bg-muted"
+							>
+								<PencilIcon size={15} />
+								编辑描述
+							</button>
+							{selected.availability === "available" ? (
+								<>
+									<Link
+										href={`/knowledge/review?vault=${encodeURIComponent(selected.id)}${requestedNote ? `&returnNote=${encodeURIComponent(requestedNote)}` : ""}`}
+										className="relative flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm"
+									>
+										<ClipboardCheckIcon size={15} />
+										发布审核
+										{pendingReviews && pendingReviews.key === selected.id && pendingReviews.count > 0 ? (
+											<span className="knowledge-status-badge">{pendingReviews.count} 待审</span>
+										) : null}
+									</Link>
+									<button
+										type="button"
+										onClick={() => setCuratorOpen(true)}
+										className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm"
+									>
+										<SparklesIcon size={15} />
+										添加资料
+									</button>
+								</>
+							) : null}
+							<button type="button" onClick={refreshAll} className="rounded border border-border p-2" aria-label="刷新知识库">
+								<RefreshCwIcon size={16} />
+							</button>
+							<button
+								type="button"
+								onClick={disconnect}
+								className="flex items-center gap-1.5 rounded border border-border px-3 py-2 text-sm text-destructive hover:bg-destructive/10"
+							>
+								<UnplugIcon size={15} />
+								移除绑定
+							</button>
+						</div>}
+					/>
+				</div>
 			) : null}
 			{error ? (
 				<p role="alert" className="m-5 text-sm text-destructive">

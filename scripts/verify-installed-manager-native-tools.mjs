@@ -1,4 +1,4 @@
-import { registerPuddingClawFixture } from './installed-worker-fixture.mjs';
+import { registerCodexFixture, registerPiWorkerFixture, registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -97,6 +97,8 @@ try {
 	const sessionId = solo.activeSession;
 	await ok('POST', `/api/sessions/${sessionId}/model`, { model: 'fixture/fixture-model' });
 	await registerPuddingClawFixture(base, worker);
+	await registerPiWorkerFixture(base);
+	await registerCodexFixture(base);
 	for (const members of [[], ['pi-b'], ['pi-b', 'pi-b']]) {
 		const invalid = await request('POST', '/api/rooms', { type: 'group', members });
 		assert.equal(invalid.status, 400, JSON.stringify(invalid.body));

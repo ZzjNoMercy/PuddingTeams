@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { mkdtemp } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { registerCodexFixture, registerPiWorkerFixture } from './installed-worker-fixture.mjs';
 
 const cli = process.argv[2];
 if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-group-create-replay.mjs /absolute/path/to/puddingteams');
@@ -36,6 +37,8 @@ let started = false;
 try {
   await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
   started = true;
+  await registerPiWorkerFixture(base);
+  await registerCodexFixture(base);
   const missing = await request('POST', '/api/rooms', payload);
   assert.equal(missing.status, 400);
   assert.equal(missing.body.code, 'room_operation_invalid');

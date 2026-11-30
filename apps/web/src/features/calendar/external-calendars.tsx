@@ -19,7 +19,7 @@ export function ExternalCalendars({ start, end, onEvents, onLoadingChange, refre
 	const router = useRouter();
 	const [selection, setSelection] = useState<Selection[]>([]), [ready, setReady] = useState(false);
 	const [providers, setProviders] = useState<CalendarProviderDescriptor[] | null>(null), [catalogError, setCatalogError] = useState<Error | null>(null);
-	const [activeId, setActiveId] = useState<string | null>(null), [picker, setPicker] = useState(false), [auth, setAuth] = useState(false);
+	const [activeId, setActiveId] = useState<string | null>(null), [picker, setPicker] = useState(false), [auth, setAuth] = useState(false), [authResume, setAuthResume] = useState(false);
 	const [sources, setSources] = useState<ExternalCalendarSource[] | null>(null), [draft, setDraft] = useState<string[]>([]);
 	const [loading, setLoading] = useState(false), [error, setError] = useState<Error | null>(null);
 	const [eventsErrors, setEventsErrors] = useState<{ providerId: string; error: Error }[]>([]), [retry, setRetry] = useState(0);
@@ -57,7 +57,10 @@ export function ExternalCalendars({ start, end, onEvents, onLoadingChange, refre
 		finally { if (serial === lists.current) setLoading(false); }
 	}, []);
 	const choose = (id: string) => { setActiveId(id); setDraft([]); void loadSources(id); };
-	const completed = useCallback(() => { setAuth(false); setRetry(n => n + 1); if (activeId) void loadSources(activeId); }, [activeId, loadSources]);
+	// 授权弹窗只依赖来源元数据，不打开日历选择：两个弹窗同时打开会互相压住，先看到的是日历选择。
+	const authorize = (provider: CalendarProviderDescriptor, resume: boolean) => { setActiveId(provider.id); setAuthResume(resume); setAuth(true); };
+	// 从日历选择里发起的授权，成功后回到该来源的日历列表；侧栏里补授权只刷新日程。
+	const completed = useCallback(() => { setAuth(false); setRetry(n => n + 1); if (activeId && authResume) void loadSources(activeId); }, [activeId, authResume, loadSources]);
 	useEffect(() => {
 		const state = eventsSequence, serial = ++state.current;
 		const selected = selection.filter(s => s.visible && providers?.some(p => p.id === s.providerId));
@@ -76,7 +79,7 @@ export function ExternalCalendars({ start, end, onEvents, onLoadingChange, refre
 	const help = (e: Error, provider?: CalendarProviderDescriptor, inline = false) => <div className={styles.sourceError} role="alert">
 		<p>{inline && provider ? `${provider.name}：` : ""}{e.message}</p>
 		{e instanceof CalendarProviderApiError && e.code === "not_configured" && provider?.setupUrl ? <Button size="sm" variant="outline" onClick={() => router.push(provider.setupUrl!)}>配置{provider.name}应用</Button>
-			: e instanceof CalendarProviderApiError && ["authorization_required", "permission_required"].includes(e.code) && provider?.authorization ? <Button size="sm" onClick={() => { if (inline) { setPicker(true); choose(provider.id); } setAuth(true); }}>用户授权</Button>
+			: e instanceof CalendarProviderApiError && ["authorization_required", "permission_required"].includes(e.code) && provider?.authorization ? <Button size="sm" onClick={() => authorize(provider, !inline)}>用户授权</Button>
 				: <Button size="sm" variant="outline" onClick={() => { if (inline) setRetry(n => n + 1); else if (provider) void loadSources(provider.id); else void loadProviders(); }}>重试</Button>}
 	</div>;
 	const alreadyAdded = (id: string) => selection.some(s => s.providerId === activeId && s.id === id);

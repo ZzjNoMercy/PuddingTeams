@@ -4,6 +4,7 @@ import { type ComponentProps, useCallback, useEffect, useLayoutEffect, useMemo, 
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ArrowRightIcon, CableIcon, CheckCircle2Icon, LoaderIcon, PackageIcon, RefreshCwIcon, SearchIcon, ShieldAlertIcon, SparklesIcon, TrashIcon, UploadIcon, WrenchIcon } from "lucide-react";
 import { toast } from "sonner";
+import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -1085,12 +1086,10 @@ export function ExtensionsPane() {
 					开发者模式已开启：本地插件代码与服务端同进程执行，拥有当前用户权限。
 				</div>
 			) : null}
-			<header className="ops-page-header ops-extensions-header">
-				<div>
-					<h1 className="ops-page-title">扩展</h1>
-					<p className="ops-page-subtitle">统一管理 Skills、提示词模板、MCP、插件和连接状态</p>
-				</div>
-				<div className="flex items-center gap-2">
+			<PageHeader
+				title="扩展"
+				description="统一管理 Skills、提示词模板、MCP、插件和连接状态。"
+				actions={<div className="flex items-center gap-2">
 					<Button
 						type="button"
 						size="sm"
@@ -1108,8 +1107,8 @@ export function ExtensionsPane() {
 						</Button>
 					) : null}
 					{view === "skills" ? <Button type="button" size="sm" className="ops-mobile-skill-import" onClick={() => setImportOpen(true)}><UploadIcon className="size-3.5" />导入 Skill</Button> : null}
-				</div>
-			</header>
+				</div>}
+			/>
 			<nav className="ops-tabs px-7" role="tablist" aria-label="扩展类型">
 				{([
 					["skills", "Skills", "任务方法与工作流"],

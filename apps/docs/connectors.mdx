@@ -92,6 +92,8 @@ PuddingTeams 激活时不会调用这个 pi 门面承担房间委托。平台自
 | Claude Code | bundled 双宿主包 | spawn | headless CLI，支持 run/continue/cancel |
 | Echo | 声明式开发样例 | spawn | 验证无代码 manifest 接入，不是用户 Agent |
 
+首次启动只创建 Manager 和 Wiki 管理员。Connector 随发行提供不等于自动创建 Worker；Codex、Claude Code、PuddingClaw 和本地 Pi Worker 都按需添加，并分别配置本机 CLI、账号和运行资源。
+
 HTTP、RPC 和 ACP 已进入 capability/manifest 词汇，但当前没有通用平台 Transport。代码型 Driver 可以自行实现网络协议；文档不把它描述成已交付的官方能力。
 
 ## MCP Server 与 Extension 的关系

@@ -75,7 +75,7 @@ function makeDriver(id: string, onCancel?: () => void): AgentDriver {
 	};
 }
 
-async function makeStack(clawFixture = true): Promise<Stack> {
+async function makeStack(clawFixture = true, piWorkerFixture = true): Promise<Stack> {
 	const dir = freshDir("pt-p5-routes-");
 	const credentials = new CredentialsStore(path.join(dir, "sec"));
 	await credentials.init();
@@ -89,6 +89,7 @@ async function makeStack(clawFixture = true): Promise<Stack> {
 		credentials,
 	);
 	await teams.init();
+	if (piWorkerFixture) await teams.upsertAgent({ name: "pi-b", description: "Pi route fixture", connector: { extensionId: "pi", connectorId: "pi", transport: "sdk", config: {} }, enabled: true });
 	if (clawFixture) await teams.upsertAgent({ name: "puddingclaw", description: "", connector: { extensionId: "puddingclaw", connectorId: "puddingclaw", transport: "spawn", config: { command: "puddingclaw" } }, enabled: true, extensionRevision: 1 });
 	const catalog = new ExtensionCatalog();
 	const drivers = new DriverRegistry();
@@ -191,40 +192,16 @@ test("P3-0 API: 关闭开发者模式的持久化窗口会阻塞并发本地安�
 	await app.close();
 });
 
-test("Phase5: DEFAULT_TEAMS 新结构——pinned manager + Wiki + 三个发行内置 Worker", async () => {
-	const { app } = await makeStack(false);
+test("Phase5: DEFAULT_TEAMS 只预置 pinned manager 与 Wiki，业务 Worker 按需创建", async () => {
+	const { app } = await makeStack(false, false);
 	const res = await app.inject({ method: "GET", url: "/api/agents" });
 	const { agents } = res.json() as { agents: Array<Record<string, unknown>> };
+	assert.deepEqual(agents.map((agent) => agent.name).sort(), ["manager", "wiki"]);
 	const manager = agents.find((a) => a.name === "manager");
 	assert.ok(manager, "agents.json 必须含 pinned manager 条目");
 	assert.equal(manager!.pinned, true);
 	assert.deepEqual(manager!.invoke, { type: "pi" });
-	const designer = agents.find((a) => a.name === "pi-b");
-	assert.deepEqual(designer, {
-		name: "pi-b",
-		displayName: "Designer",
-		description: "负责UI/UX设计和PPT制作",
-		connector: { extensionId: "pi", connectorId: "pi", transport: "sdk", config: {} },
-		enabled: true,
-		extensionRevision: 1,
-	});
-	const claude = agents.find((a) => a.name === "claude-code");
-	assert.deepEqual(claude, {
-		name: "claude-code",
-		description: "Anthropic Claude Code CLI worker（spawn + stream-json 流式）",
-		connector: { extensionId: "claude-code", connectorId: "claude-code", transport: "spawn", config: {} },
-		enabled: true,
-		extensionRevision: 1,
-	});
-	const codex = agents.find((a) => a.name === "codex");
-	assert.deepEqual(codex, {
-		name: "codex",
-		description: "OpenAI Codex CLI worker（spawn + JSONL 流式）",
-		connector: { extensionId: "codex", connectorId: "codex", transport: "spawn", config: {} },
-		enabled: true,
-		extensionRevision: 1,
-	});
-	assert.ok(!agents.some((a) => a.name === "puddingclaw" || a.name === "puddingclaw-http"));
+	assert.equal(agents.find((agent) => agent.name === "wiki")?.builtinId, "wiki");
 	await app.close();
 });
 

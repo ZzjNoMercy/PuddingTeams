@@ -1,4 +1,4 @@
-import { registerPuddingClawFixture } from './installed-worker-fixture.mjs';
+import { registerCodexFixture, registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -88,6 +88,7 @@ try {
 	const sessionId = solo.activeSession;
 	await ok('POST', `/api/sessions/${sessionId}/model`, { model: 'fixture/fixture-model' });
 	await registerPuddingClawFixture(base, worker);
+	await registerCodexFixture(base);
 	const group = (await ok('POST', '/api/rooms', { type: 'group', members: ['puddingclaw', 'codex'] })).room;
 	await ok('POST', `/api/sessions/${group.activeSession}/model`, { model: 'fixture/fixture-model' });
 	for (const content of ['fresh-one', 'fresh-two']) {
