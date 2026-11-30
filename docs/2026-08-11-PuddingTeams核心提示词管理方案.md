@@ -15,7 +15,7 @@ Manager 和 Pi Worker 使用同一原生会话机制，模型/思考设置作用
 
 ## 2026-10-14 P3：原生 Worker 对话与快照
 
-Manager 继续使用 Pi 1.2.0 SDK，增加 delegation/Goal；Pi Worker 单聊也使用原生 SDK，但按持久负责人装配自己的指令、模型、工具、MCP 白名单、Capability 和知识授权。单聊只有一份可发送的 Session，不创建委派来承载每条输入，不获得 Manager delegation/Goal/日历控制。内置 Wiki 保持受限知识工具面，使用既有 prepare/submit 候选管线，提交即停并等待审核；任意原生写工具、扩展、MCP 与 Workspace 指令不进入它。普通 Worker 保持知识读取、默认 memory 待审核请求和已授权能力。全新会话在 Window 负责人落盘后注册知识工具；真实用户 JSONL 与素材绑定在 provider 发送前完成，SDK Skill/模板展开只改变执行文本，不改原始素材。其他 Connector 本阶段仍用既有直派通道，不宣称支持原生忙碌输入或快照。
+Manager 继续使用 Pi 1.7.0 SDK，增加 delegation/Goal；Pi Worker 单聊也使用原生 SDK，但按持久负责人装配自己的指令、模型、工具、MCP 白名单、Capability 和知识授权。单聊只有一份可发送的 Session，不创建委派来承载每条输入，不获得 Manager delegation/Goal/日历控制。内置 Wiki 保持受限知识工具面，使用既有 prepare/submit 候选管线，提交即停并等待审核；任意原生写工具、扩展、MCP 与 Workspace 指令不进入它。普通 Worker 保持知识读取、默认 memory 待审核请求和已授权能力。全新会话在 Window 负责人落盘后注册知识工具；真实用户 JSONL 与素材绑定在 provider 发送前完成，SDK Skill/模板展开只改变执行文本，不改原始素材。其他 Connector 本阶段仍用既有直派通道，不宣称支持原生忙碌输入或快照。
 
 `windows.json` v3 在同一次原子写中保存 `windows` 和 `sessionRefs[sessionId]={sessionId,ownerAgentId,createdAt,sourceSnapshotId?,provider?}`；`sessions[]` 保留成员 ID 索引。provider 对 Pi 原生会话记录 `driverId:"pi-native"`、负责人配置修订和 SDK sessionId。打开时按 ownerAgentId 装配；成员数量不改变负责人。一个 Worker/Workspace 保持一个 direct Window，里面可以有多段原生对话。旧 v1/v2 开发状态显式拒绝，不迁移、不删除；缺负责人记录拒绝，已删除或停用负责人保留只读历史。
 

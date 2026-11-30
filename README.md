@@ -19,7 +19,7 @@ PuddingTeams 1.0 把一次次独立的 Agent 调用组织成可恢复的长期�
 
 PuddingTeams 以 [pi](https://github.com/earendil-works/pi) 的 coding agent SDK 为上游基座，把 pi 的 Session、Model Runtime、工具和资源装配能力扩展成面向团队协作的产品：Rooms、Manager/Worker 编排、跨 Agent Connector、Goal/WorkPlan、HITL、Workspace、Artifact 与可信验收都由 PuddingTeams 提供。
 
-1.0 主程序**精确固化** `@earendil-works/pi-coding-agent@0.84.4`，lockfile 中配套的 pi 核心包也解析到 `0.84.4`。这不是一个未声明的 pi fork，也不是 pi 官方发行版；pi 负责单 Agent Harness 基础，PuddingTeams 在应用层增加 Teams 控制面。升级 pi 时会显式修改固定版本，并重新通过发布门禁和真实 Connector 验证，不随依赖范围自动漂移。
+1.0 主程序**精确固化** `@earendil-works/pi-coding-agent@1.7.0`，lockfile 中配套的 pi 核心包也解析到 `1.7.0`。这不是一个未声明的 pi fork，也不是 pi 官方发行版；pi 负责单 Agent Harness 基础，PuddingTeams 在应用层增加 Teams 控制面。升级 pi 时会显式修改固定版本，并重新通过发布门禁和真实 Connector 验证，不随依赖范围自动漂移。
 
 ## 不是更多聊天窗口，而是一间真正能工作的房间
 

@@ -31,7 +31,7 @@ export interface ThinkingCapabilityOverride {
 const THINKING_CAPABILITY_OVERRIDES: Record<string, ThinkingCapabilityOverride> = {
 	// DeepSeek 官方 Chat Completions 明确支持 reasoning_effort=[none,low,high,max]，
 	// 默认 high，minimal→low、medium/xhigh→high；GET /models 亦下发
-	// effort.supported_levels=[low,high,max]。但 pi-ai 目录（0.84.4~0.87.1 实测
+	// effort.supported_levels=[low,high,max]。但 pi-ai 目录（0.84.4~1.7.0 实测
 	// 均未变）把 compat.supportsReasoningEffort 留空，adapter 因此只发
 	// thinking:{type:enabled}，把三档压成一种行为。
 	"deepseek/deepseek-v4-flash": {

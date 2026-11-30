@@ -1,0 +1,79 @@
+diff --git a/mcp-panel.ts b/mcp-panel.ts
+index b2a4afe62d5c131224e86b1e1fa18b0886f96e8a..6839d88a567f0dd9f787a65d746b59c96aca4267 100644
+--- a/mcp-panel.ts
++++ b/mcp-panel.ts
+@@ -138,7 +138,7 @@ class McpPanelView implements Component {
+     private readonly theme: McpPanelTheme,
+   ) {}
+ 
+-  render(width: number): string[] {
++  render(width: number): readonly string[] {
+     const panelWidth = Math.max(0, width);
+     const innerWidth = Math.max(0, panelWidth - 2);
+     const state = this.getState();
+@@ -1125,7 +1125,7 @@ class McpPanel {
+     };
+   }
+ 
+-  render(width: number): string[] {
++  render(width: number): readonly string[] {
+     return this.view.render(width);
+   }
+ 
+diff --git a/mcp-setup-panel.ts b/mcp-setup-panel.ts
+index 4ff5b62cdd947d49a1ce9f539f74b81fc7e02793..e866df3106503e6ab98877e5f48b30e32fb54e0a 100644
+--- a/mcp-setup-panel.ts
++++ b/mcp-setup-panel.ts
+@@ -227,7 +227,7 @@ class McpSetupPanelView implements Component {
+     private readonly theme: McpPanelTheme,
+   ) {}
+ 
+-  render(width: number): string[] {
++  render(width: number): readonly string[] {
+     const panelWidth = Math.max(MIN_PANEL_WIDTH, width);
+     const innerWidth = panelWidth - 2;
+     const contentWidth = innerWidth - INSET * 2;
+@@ -1020,7 +1020,7 @@ export class McpSetupPanel {
+     };
+   }
+ 
+-  render(width: number): string[] {
++  render(width: number): readonly string[] {
+     return this.view.render(width);
+   }
+ 
+diff --git a/proxy-modes.ts b/proxy-modes.ts
+index 7f60039d51a65a2405c2cd84e69cd10e23a2df28..b79ebec5b814ca06c9ee5dce3bd8f48145c5837b 100644
+--- a/proxy-modes.ts
++++ b/proxy-modes.ts
+@@ -27,7 +27,7 @@ import { paginate, rankSuggestions, rankToolMatches, resolveSearchKeywords, scor
+ import { approvalBlockedResult, ensureToolCallApproved, isToolCallApprovalRequired, type ToolCallApprovalResult } from "./tool-approval.ts";
+ import { describeFailure, isServerInActiveFailureBackoff } from "./failure-backoff.ts";
+ import { classifierRegistryOf, semanticSearch, type SemanticClassifierRegistry, type SemanticSearchBackend } from "./semantic-search.ts";
+-import { getInputRequiredNeedsUiDetails } from "./errors.ts";
++import { getInputRequiredNeedsUiDetails, type InputRequiredIdentity } from "./errors.ts";
+ import { createJsonSchemaValidator } from "./json-schema-validator.ts";
+ import { describeProjectServerBlock, disabledServerReason } from "./project-server-trust.ts";
+ import { findScriptTool } from "./script-tool-surface.ts";
+@@ -45,7 +45,7 @@ export type NestedCallHandOff = (call: {
+   serverName: string;
+   toolMeta: ToolMetadata;
+   args: Record<string, unknown> | undefined;
+-  callIdentity: Record<string, string>;
++  callIdentity: InputRequiredIdentity & { canonicalTool: string };
+ }) => Promise<ProxyToolResult | undefined>;
+ type ClientCallToolResult = Awaited<ReturnType<Client["callTool"]>>;
+ type ClientReadResourceResult = Awaited<ReturnType<Client["readResource"]>>;
+diff --git a/tool-result-renderer.ts b/tool-result-renderer.ts
+index 3310c6ee0d7ab8ee199ace2cf6190590ace5bc08..1de27a0973f639b31dc8d1c1c38f4636d77770aa 100644
+--- a/tool-result-renderer.ts
++++ b/tool-result-renderer.ts
+@@ -146,7 +146,7 @@ class CollapsibleText implements Component {
+     this.footerText = new Text(`${ellipsis}\n${expandHint}`, 0, 0);
+   }
+ 
+-  render(width: number): string[] {
++  render(width: number): readonly string[] {
+     if (this.expanded) {
+       return this.fullText.render(width);
+     }

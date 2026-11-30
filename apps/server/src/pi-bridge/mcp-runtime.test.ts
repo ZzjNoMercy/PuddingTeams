@@ -17,7 +17,7 @@ test("受管 MCP 在会话启动时连接，并把发现的工具直接注册给
 	const resolved = applyManagedMcpStartupPolicy(source);
 
 	assert.equal(MANAGED_MCP_SETTINGS.directTools, true);
-	assert.equal(MANAGED_MCP_SETTINGS.scriptMode, false);
+	assert.equal("scriptMode" in MANAGED_MCP_SETTINGS, false);
 	assert.equal(MANAGED_MCP_SETTINGS.requestTimeoutMs, 10_000);
 	assert.equal(resolved.remote?.lifecycle, "eager");
 	assert.equal(resolved.lazy?.lifecycle, "eager");

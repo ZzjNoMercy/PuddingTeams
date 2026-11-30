@@ -27,7 +27,7 @@ Fastify Server
 
 | 层 | 当前实现 | 作用 |
 | --- | --- | --- |
-| Manager Harness | `@earendil-works/pi-coding-agent` 0.84.4（精确固定） | Manager 会话、工具、资源装配和本地 pi Worker |
+| Manager Harness | `@earendil-works/pi-coding-agent` 1.7.0（精确固定） | Manager 会话、工具、资源装配和本地 pi Worker |
 | Server | Node.js 22.19+、TypeScript、Fastify 5 | API、WebSocket、状态存储与 Agent Runtime |
 | Web | Next.js 16、React 19、Tailwind CSS 4 | 聊天、配置、执行 Inspector；生产态静态导出 |
 | Desktop | Electron 43、electron-builder | 启动同一 Server bundle，并加载同源 Web |
@@ -38,7 +38,7 @@ Fastify Server
 
 ## pi 在系统里的位置
 
-[pi](https://github.com/earendil-works/pi) 是 PuddingTeams 的上游 Agent Harness 基座。1.0 在 `apps/server/package.json` 中精确固定 `@earendil-works/pi-coding-agent@0.84.4`，lockfile 中配套的 `pi-agent-core`、`pi-ai`、`pi-tui` 等包也解析到 `0.84.4`，避免运行语义随依赖范围静默变化。
+[pi](https://github.com/earendil-works/pi) 是 PuddingTeams 的上游 Agent Harness 基座。1.0 在 `apps/server/package.json` 中精确固定 `@earendil-works/pi-coding-agent@1.7.0`，lockfile 中配套的 `pi-agent-core`、`pi-ai`、`pi-tui` 等包也解析到 `1.7.0`，避免运行语义随依赖范围静默变化。
 
 PuddingTeams 不是 pi 的官方发行版，也不维护一份未声明的 pi fork。它复用 pi 的 Session、Model Runtime、工具、资源加载和 Extension API，在应用层增加 Room/Teams、Manager/Worker 编排、Driver SPI/PWCP、Goal/WorkPlan、HITL、Workspace、Artifact 和可信验收。pi 有两种职责，不能混为一谈：
 

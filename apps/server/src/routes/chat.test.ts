@@ -50,7 +50,9 @@ test("CLI-managed health identifies the exact server instance and data home", as
 	try {
 		const response = await app.inject({ method: "GET", url: "/api/health" });
 		assert.equal(response.statusCode, 200);
-		assert.deepEqual(response.json(), { ok: true, service: "puddingteams-server", piVersion: response.json().piVersion, dataHomeId: "fixture-home", runId: "fixture-run" });
+		const expectedPiVersion = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).dependencies["@earendil-works/pi-coding-agent"] as string;
+		assert.equal(response.json().piVersion, expectedPiVersion);
+		assert.deepEqual(response.json(), { ok: true, service: "puddingteams-server", piVersion: expectedPiVersion, dataHomeId: "fixture-home", runId: "fixture-run" });
 	} finally {
 		await sessions.disposeAll();
 		await app.close();

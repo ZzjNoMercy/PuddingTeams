@@ -6,7 +6,7 @@
  * （assets、extensions/connectors、apps/web/out、templates）在 npm 包内原样成立：
  *
  *   runtime/apps/server/src/server.bundle.mjs   esbuild 单文件（pi SDK 内联）
- *   runtime/apps/server/src/{app-bridge.bundle.js,mcp-keyring-helper.cjs,mcp-script-worker.mjs}
+ *   runtime/apps/server/src/{app-bridge.bundle.js,mcp-keyring-helper.cjs}
  *                                               pi-mcp-adapter 运行时资源
  *   runtime/apps/server/src/cli/cli.bundle.mjs  init/doctor/extension CLI
  *   runtime/apps/server/assets/                 pi 默认头像等包内资源
@@ -30,6 +30,8 @@ const skipWeb = process.argv.includes("--skip-web");
 const BANNER = 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);';
 const serverVersion = JSON.parse(readFileSync(path.join(ROOT, "apps", "server", "package.json"), "utf-8")).version;
 if (!serverVersion) throw new Error("apps/server/package.json 缺少 version");
+const piVersion = JSON.parse(readFileSync(path.join(ROOT, "apps", "server", "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), "utf-8")).version;
+if (!piVersion) throw new Error("@earendil-works/pi-coding-agent package.json 缺少 version");
 
 function step(msg) {
 	console.log(`\x1b[36m▸\x1b[0m ${msg}`);
@@ -57,7 +59,10 @@ async function bundle(entry, outfile) {
 		format: "esm",
 		target: "node22",
 		banner: { js: BANNER },
-		define: { PUDDINGTEAMS_HOST_VERSION_DEFINE: JSON.stringify(serverVersion) },
+		define: {
+			PUDDINGTEAMS_HOST_VERSION_DEFINE: JSON.stringify(serverVersion),
+			PUDDINGTEAMS_PI_VERSION_DEFINE: JSON.stringify(piVersion),
+		},
 		outfile,
 		logLevel: "warning",
 	});
@@ -86,7 +91,7 @@ await bundle(
 );
 
 step("pi-mcp-adapter 运行时资源");
-for (const asset of ["app-bridge.bundle.js", "mcp-keyring-helper.cjs", "mcp-script-worker.mjs"]) {
+for (const asset of ["app-bridge.bundle.js", "mcp-keyring-helper.cjs"]) {
 	cpSync(
 		path.join(ROOT, "apps", "server", "node_modules", "pi-mcp-adapter", asset),
 		path.join(RUNTIME, "apps", "server", "src", asset),

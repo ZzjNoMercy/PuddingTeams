@@ -3,14 +3,13 @@ import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import type { McpServerStore } from "../store/mcp-servers.js";
 
 export const MANAGED_MCP_EXTENSION_NAME = "puddingteams-mcp-adapter";
-export const MANAGED_MCP_ADAPTER_VERSION = "5.3.0";
+export const MANAGED_MCP_ADAPTER_VERSION = "7.0.1";
 
 export const MANAGED_MCP_SETTINGS = {
 	hostConfigDiscovery: "off",
 	// 当前阶段每个 Agent 勾选的 Server/工具数量有限：直接把远端工具注册成
 	// 一等 Pi tool，避免模型必须先经过 mcp search/describe 网关。
 	directTools: true,
-	scriptMode: false,
 	mcpFooterStatus: "off",
 	notifyOnStartupConnect: false,
 	sampling: false,

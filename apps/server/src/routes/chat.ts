@@ -25,11 +25,16 @@ import { localViewerIdentity } from "./identity.js";
 
 /**
  * Version of the bundled pi SDK, surfaced via /api/health for the About
- * dialog. The package's exports map hides ./package.json and defines only an
- * `import` condition, so resolve via import.meta and read the manifest next
- * to the entry point.
+ * dialog. Runtime bundles receive the exact version from esbuild; dev/tsx resolves
+ * the package entry and reads the neighboring manifest because ./package.json is
+ * not exported.
  */
+declare const PUDDINGTEAMS_PI_VERSION_DEFINE: string | undefined;
+
 function readPiVersion(): string | undefined {
+	if (typeof PUDDINGTEAMS_PI_VERSION_DEFINE === "string" && PUDDINGTEAMS_PI_VERSION_DEFINE.trim()) {
+		return PUDDINGTEAMS_PI_VERSION_DEFINE.trim();
+	}
 	try {
 		const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
 		let dir = path.dirname(entry);
