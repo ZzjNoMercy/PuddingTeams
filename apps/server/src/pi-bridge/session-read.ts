@@ -1,4 +1,4 @@
-import { SessionManager, buildSessionProjection, type ExtensionAPI, type InlineExtension, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { SessionManager, buildSessionProjection, type ExtensionAPI, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 type AgentMessage = SessionMessageEntry["message"];
 import { Type, type Static } from "typebox";
 import type { TeamsStore } from "../store/teams.js";

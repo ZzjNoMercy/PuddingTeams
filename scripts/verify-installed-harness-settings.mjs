@@ -1,33 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:net';
-import { mkdtemp } from 'node:fs/promises';
-import path from 'node:path';
-import { promisify } from 'node:util';
+import { createInstalledHarness } from './lib/installed-harness.mjs';
 
-const run = promisify(execFile);
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-harness-settings.mjs /absolute/path/to/installed/bin/puddingteams');
-const home = await mkdtemp('/private/tmp/puddingteams-m1-harness-');
-const env = { PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const reserve = createServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, body) => {
-  const response = await fetch(`${base}/api/settings/harness`, {
-    method,
-    headers: body ? { 'content-type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(10000),
-  });
-  return { status: response.status, body: await response.json() };
-};
-let started = false;
+const { home, request: rawRequest, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-m1-harness-',
+  usage: 'node scripts/verify-installed-harness-settings.mjs /absolute/path/to/installed/bin/puddingteams',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+  timeoutMs: 10_000,
+  stopTimeoutMs: 30_000,
+});
+const request = (method, body) => rawRequest(method, '/api/settings/harness', body);
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await start();
   const initial = await request('GET');
   assert.equal(initial.status, 200);
   assert.match(initial.body.revision, /^[a-f0-9]{64}$/);
@@ -43,10 +26,8 @@ try {
   assert.equal(beforeRestart.body.revision, accepted.body.revision);
   assert.equal(beforeRestart.body.harness.codeSearch.defaultProvider, 'fff');
   assert.equal(beforeRestart.body.harness.goalRecovery.mode, 'safe_auto');
-  await run(cli, ['stop'], { env, timeout: 30000 });
-  started = false;
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await stop();
+  await start();
   const afterRestart = await request('GET');
   assert.equal(afterRestart.body.revision, accepted.body.revision);
   assert.equal(afterRestart.body.harness.goalRecovery.mode, 'safe_auto');
@@ -56,5 +37,5 @@ try {
   assert.equal(normalized.body.revision, (await request('GET')).body.revision);
   console.log(JSON.stringify({ home, initialRevision: initial.body.revision, acceptedRevision: accepted.body.revision, staleStatus: stale.status, revisionStableAcrossRestart: true, normalizedRevisionMatchesGet: true }, null, 2));
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 30000 }).catch(() => undefined);
+  await stop();
 }

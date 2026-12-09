@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { SerialQueue, writeAtomicJson } from "../store/atomic-json.js";
 import type { ExecutionReceipt, ExecutionState } from "./execution-receipt.js";
 import type { DriverTransport, DriverWorkspaceCapabilities, InteractionRequest, NormalizedResult } from "./types.js";
 import type { WorkspaceExecutionPolicy } from "./workspace-execution.js";
@@ -20,9 +21,7 @@ export interface DelegationRecord {
 	managerToolCallId?: string;
 	invocationKind?: "manager_tool" | "direct_chat";
 	requestHash?: string;
-	purpose: "execution" | "verification" | "knowledge_compile";
-	/** Immutable link to the platform-owned CompileJob journal. */
-	compileJobId?: string;
+	purpose: "execution" | "verification";
 	verificationId?: string;
 	verifiesSubmissionId?: string;
 	environmentProfileId?: string;
@@ -147,7 +146,7 @@ interface InteractionsFile {
  * InteractionSecretStore（AES-256 加密，0600）。参考方案 §7.2。
  */
 export class DelegationStore {
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	private readonly delegationsFile: string;
 	private readonly interactionsFile: string;
 
@@ -162,12 +161,7 @@ export class DelegationStore {
 
 	/** Run `fn` after all previously queued mutations (in-process mutex). */
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(fn, fn);
-		this.queue = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
+		return this.queue.run(fn);
 	}
 
 	private async readFile(file: string): Promise<Record<string, unknown>> {
@@ -184,11 +178,8 @@ export class DelegationStore {
 		}
 	}
 
-	private async writeFile(file: string, data: unknown): Promise<void> {
-		await mkdir(this.stateDir, { recursive: true });
-		const tmp = `${file}.${randomUUID().slice(0, 8)}.tmp`;
-		await writeFile(tmp, JSON.stringify(redactValue(data), null, 2) + "\n", "utf-8");
-		await rename(tmp, file);
+	private writeFile(file: string, data: unknown): Promise<void> {
+		return writeAtomicJson(file, redactValue(data), { pretty: true, fsync: false, dirSync: false, exclusive: false });
 	}
 
 	private async loadDelegations(): Promise<Record<string, DelegationRecord>> {
@@ -284,7 +275,7 @@ export class DelegationStore {
 			"workspaceExecutionPolicy", "executionCwd",
 			"workspaceCapabilities", "capabilityFingerprint", "readOnlyAssessment", "admissionInteractionId", "workerStarted", "options",
 			"replacementAdmissionReady",
-			"verificationId", "verifiesSubmissionId", "environmentProfileId", "verificationEnvironmentId", "compileJobId",
+			"verificationId", "verifiesSubmissionId", "environmentProfileId", "verificationEnvironmentId",
 		];
 		for (const key of immutableKeys) {
 			if (!(key in patch)) continue;

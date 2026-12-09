@@ -21,7 +21,6 @@ import type {
 	PiResourceConfig,
 	PiResourcePreview,
 	ProviderSummary,
-	PuddingTeamsExtensionManifest,
 	ResourceDiagnostic,
 	RoomSession,
 	RoomTimelineSnapshot,
@@ -300,12 +299,6 @@ export interface KnowledgeDiffHunk {
 	lines: KnowledgeDiffLine[];
 }
 
-/** 内部固定快照 vs 当前磁盘的行级 diff。 */
-export async function getKnowledgeNoteDiff(id: string, notePath: string): Promise<{ path: string; hunks: KnowledgeDiffHunk[]; truncated: boolean }> {
-	const url = `${SERVER_URL}/api/knowledge/${encodeURIComponent(id)}/note-diff?path=${encodeURIComponent(notePath)}`;
-	return knowledgeResponse(await fetch(url));
-}
-
 export interface KnowledgeSearchHit {
 	path: string;
 	title: string;
@@ -533,23 +526,8 @@ export async function saveKnowledgeSchema(id: string, schema: KnowledgeSchemaPre
 	}))).schema;
 }
 
-// ---- Wiki 编译 / 审核 / 发布（M3/M4：T30/T31/T33/T40/T42/T44）----
+// ---- Wiki 审核 / 发布 ----
 // 错误体沿用 { error, code }；409 的 code 区分 expired / state_conflict / conflict 等。
-
-export type WikiCompileJobStatus = "queued" | "running" | "candidate_ready" | "failed" | "cancelled";
-
-export interface WikiCompileJob {
-	id: string;
-	operationId: string;
-	targetBindingId: string;
-	agentId: string;
-	task: string;
-	status: WikiCompileJobStatus;
-	candidateBatchId?: string;
-	failureCode?: string;
-	createdAt: string;
-	updatedAt: string;
-}
 
 /** 冲突的具体成因：语义不同，展示也不同（过期作废 ≠ 发布冲突）。 */
 export type WikiBatchConflictReason = "review_window_expired" | "publish_rejected" | "publish_preflight" | "publish_interrupted" | "publish_external" | "publish_uncertain";
@@ -594,10 +572,6 @@ export async function createWikiCuratorJob(input: {
 	return knowledgeResponse(await fetch(`${SERVER_URL}/api/wiki/curator-jobs`, {
 		method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
 	}));
-}
-
-export async function listWikiCuratorJobs(bindingId?: string): Promise<WikiCuratorJob[]> {
-	return (await knowledgeResponse<{ jobs: WikiCuratorJob[] }>(await fetch(`${SERVER_URL}/api/wiki/curator-jobs${bindingId ? `?bindingId=${encodeURIComponent(bindingId)}` : ""}`))).jobs;
 }
 
 export interface WikiCuratorTaskPage {
@@ -772,32 +746,6 @@ export interface WikiPublicationDetail extends Omit<WikiPublicationSummary, "com
 	files: WikiPublishFileRecord[];
 	committedGroups: string[][];
 	results: Array<{ path: string; beforeHash: string | null; afterHash: string | null; status: string; receiptRef?: string }>;
-}
-
-export async function createWikiCompileJob(input: {
-	operationId: string; bindingId: string; agentId: string; task: string; sourceAcceptanceIds: string[];
-}): Promise<{ job: WikiCompileJob; replayed: boolean }> {
-	return knowledgeResponse(await fetch(`${SERVER_URL}/api/wiki/compile-jobs`, {
-		method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
-	}));
-}
-
-export async function listWikiCompileJobs(bindingId?: string): Promise<WikiCompileJob[]> {
-	const query = bindingId ? `?bindingId=${encodeURIComponent(bindingId)}` : "";
-	return (await knowledgeResponse<{ jobs: WikiCompileJob[] }>(await fetch(`${SERVER_URL}/api/wiki/compile-jobs${query}`))).jobs;
-}
-
-export async function getWikiCompileJob(id: string): Promise<{ job: WikiCompileJob; batch?: WikiPublicationBatch }> {
-	return knowledgeResponse(await fetch(`${SERVER_URL}/api/wiki/compile-jobs/${encodeURIComponent(id)}`));
-}
-
-export async function cancelWikiCompileJob(id: string): Promise<WikiCompileJob> {
-	return (await knowledgeResponse<{ job: WikiCompileJob }>(await fetch(`${SERVER_URL}/api/wiki/compile-jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }))).job;
-}
-
-export async function listWikiBatches(bindingId?: string): Promise<WikiBatchSummary[]> {
-	const query = bindingId ? `?bindingId=${encodeURIComponent(bindingId)}` : "";
-	return (await knowledgeResponse<{ batches: WikiBatchSummary[] }>(await fetch(`${SERVER_URL}/api/wiki/batches${query}`))).batches;
 }
 
 export type WikiReviewStatusFilter = "pending" | "needs_action" | "processed" | "all";
@@ -978,12 +926,6 @@ export async function deleteViewerAvatar(): Promise<ViewerIdentity> {
 	return viewerIdentityResponse(await fetch(`${SERVER_URL}/api/identity/avatar`, { method: "DELETE" }));
 }
 
-export async function listSessions(): Promise<SessionSummary[]> {
-	const res = await fetch(`${SERVER_URL}/api/sessions`);
-	if (!res.ok) throw new Error(`list sessions failed: ${res.status}`);
-	return ((await res.json()) as { sessions: SessionSummary[] }).sessions;
-}
-
 export async function listManagerWorks(): Promise<ManagerWorkIndexItem[]> {
 	const res = await fetch(`${SERVER_URL}/api/rooms/solo/work-index`);
 	if (!res.ok) throw new Error(`list Manager works failed: ${res.status}`);
@@ -1086,11 +1028,6 @@ export async function discoverProviderModels(input: {
 		body: JSON.stringify(input),
 	});
 	return (await res.json()) as { ok: boolean; error?: string; models: Array<{ id: string; name?: string }> };
-}
-
-export async function deleteSession(sessionId: string): Promise<void> {
-	const res = await fetch(`${SERVER_URL}/api/sessions/${sessionId}`, { method: "DELETE" });
-	if (!res.ok) throw new Error(`delete session failed: ${res.status}`);
 }
 
 export async function setSessionModel(sessionId: string, model: string): Promise<string> {
@@ -1401,12 +1338,6 @@ export async function fetchRoomDelegationProcesses(
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
 	const body = (await res.json()) as { delegations?: WorkerProcessListItem[] };
 	return body.delegations ?? [];
-}
-
-export async function fetchDelegationProcess(delegationId: string): Promise<WorkerProcessInfo> {
-	const res = await fetch(`${SERVER_URL}/api/delegations/${delegationId}/process`);
-	if (!res.ok) throw new Error(`fetch delegation process failed: ${res.status}`);
-	return (await res.json()) as WorkerProcessInfo;
 }
 
 async function responseError(res: Response, fallback: string): Promise<Error> {
@@ -1937,15 +1868,6 @@ export async function uninstallExtension(extensionId: string): Promise<void> {
 	await ensureOk(res, "uninstall extension failed");
 }
 
-/** 读取 Agent 的 Connector 绑定与对应扩展 manifest（未绑定时均为 null）。 */
-export async function getAgentConnector(
-	name: string,
-): Promise<{ connector: AgentConnectorBinding | null; extension: PuddingTeamsExtensionManifest | null; securityWarnings: string[] }> {
-	const res = await fetch(`${SERVER_URL}/api/agents/${encodeURIComponent(name)}/connector`);
-	if (!res.ok) throw new Error(`get connector failed: ${res.status}`);
-	return (await res.json()) as { connector: AgentConnectorBinding | null; extension: PuddingTeamsExtensionManifest | null; securityWarnings: string[] };
-}
-
 /** 设置/更换 Connector 绑定（secrets 明文提交，服务端只存 secretRefs）。 */
 export function putAgentConnector(
 	name: string,
@@ -2055,17 +1977,6 @@ export function setAgentEnabled(
 	);
 }
 
-/** pinned manager 可编辑配置（§10.5）：描述 + manager settings 合并更新。 */
-export function updateManager(input: {
-	expectedRevision: number;
-	description?: string;
-	manager?: PiManagerSettingsPatch;
-	responsibility?: AgentConfig["responsibility"] | null;
-	piResources?: PiResourceConfig | null;
-}): Promise<MutationResponse> {
-	return postJson<MutationResponse>("/api/agents/manager/manager", input, "update manager failed", "PATCH");
-}
-
 export async function previewAgentPiResources(name: string, workspaceId?: string): Promise<PiResourcePreview> {
 	const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
 	const res = await fetch(`${SERVER_URL}/api/agents/${encodeURIComponent(name)}/pi-resources/preview${query}`);
@@ -2080,15 +1991,6 @@ export async function fetchAgentToolPreview(name: string): Promise<AgentToolPrev
 	const body = (await res.json()) as { preview?: AgentToolPreview; error?: string };
 	if (!res.ok) throw new Error(body.error ?? `fetch tool preview failed: ${res.status}`);
 	return body.preview!;
-}
-
-export function putAgentPiResources(name: string, piResources: PiResourceConfig | null, expectedRevision: number): Promise<MutationResponse> {
-	return postJson<MutationResponse>(
-		`/api/agents/${encodeURIComponent(name)}/pi-resources`,
-		{ piResources, expectedRevision },
-		"save pi resources failed",
-		"PUT",
-	);
 }
 
 /**
@@ -2133,31 +2035,11 @@ export async function listSkillLibrary(): Promise<{ skills: SkillEntry[]; diagno
 	return { skills: body.skills ?? [], diagnostics: body.diagnostics ?? [] };
 }
 
-export function createSkillResource(input: {
-	name: string;
-	content: string;
-	description?: string;
-	disableModelInvocation?: boolean;
-}): Promise<{ skill: SkillEntry; diagnostics: ResourceDiagnostic[] }> {
-	return postJson("/api/resources/skills", input, "create skill failed");
-}
-
 export async function getSkillResource(name: string): Promise<SkillDocument> {
 	const res = await fetch(`${SERVER_URL}/api/resources/skills/${encodeURIComponent(name)}`);
 	const body = (await res.json()) as { skill?: SkillDocument; error?: string };
 	if (!res.ok) throw new Error(body.error ?? `get skill failed: ${res.status}`);
 	return body.skill!;
-}
-
-export function updateSkillResource(
-	name: string,
-	input: { content: string; description?: string; disableModelInvocation?: boolean },
-): Promise<{ skill: SkillEntry; diagnostics: ResourceDiagnostic[] }> {
-	return postJson(`/api/resources/skills/${encodeURIComponent(name)}`, input, "update skill failed", "PUT");
-}
-
-export function deleteSkillResource(name: string): Promise<void> {
-	return deleteResource(`/api/resources/skills/${encodeURIComponent(name)}`, "delete skill failed");
 }
 
 export function importSkillResource(path: string): Promise<{ skill: SkillEntry; diagnostics: ResourceDiagnostic[] }> {
@@ -2309,6 +2191,25 @@ export async function openRoomFile(roomId: string, targetPath: string): Promise<
 	return body.path;
 }
 
+export interface RoomFilePreviewResponse {
+	path: string;
+	name: string;
+	extension: string;
+	content: string;
+}
+
+/** 读取房间工作区内的文本/HTML 文件用于只读沙箱预览。 */
+export async function fetchRoomFilePreview(roomId: string, targetPath: string): Promise<RoomFilePreviewResponse> {
+	const res = await fetch(
+		`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/file-preview?path=${encodeURIComponent(targetPath)}`,
+		{ cache: "no-store" },
+	);
+	const body = (await res.json().catch(() => null)) as (RoomFilePreviewResponse & { error?: string }) | null;
+	if (!res.ok) throw new Error(body?.error ?? `file preview failed: ${res.status}`);
+	if (!body || typeof body.content !== "string") throw new Error("server did not return preview content");
+	return body;
+}
+
 /** 发起对话：direct（单聊）/ group（群聊）。单聊按 worker 去重，命中返回 existed。 */
 export class WorkerDisabledError extends Error {
 	constructor(message: string) {
@@ -2386,7 +2287,7 @@ export async function browseWorkspaceDirectories(path: string): Promise<Workspac
 	return body;
 }
 
-export async function pickWorkspaceDirectory(initialPath: string): Promise<string | undefined> {
+export async function pickWorkspaceDirectory(initialPath = ""): Promise<string | undefined> {
 	// 桌面宿主：优先用主进程原生目录选择器（Finder/Explorer），比 server 端
 	// AppleScript/对话框更自然；浏览器里回退到 server 路由。
 	const bridge = getDesktopBridge();
@@ -2476,11 +2377,25 @@ export async function setDeveloperMode(enabled: boolean): Promise<boolean> {
 	return body.developerMode === true;
 }
 
-/** 删除窗口（级联删除其全部 pi session）。solo 会被后端拒绝。 */
-export async function deleteRoom(id: string, onlySessionId?: string): Promise<void> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(id)}${onlySessionId ? `?onlySession=${encodeURIComponent(onlySessionId)}` : ""}`, { method: "DELETE" });
+export class RoomDeleteConflictError extends Error {
+	constructor(message: string, readonly code?: string, readonly activeTurnCount?: number) {
+		super(message);
+		this.name = "RoomDeleteConflictError";
+	}
+}
+
+/** 删除窗口（级联删除其全部 pi session / 群内全部成员 session）。solo 会被后端拒绝。 */
+export async function deleteRoom(id: string, onlySessionId?: string, options?: { abortActive?: boolean }): Promise<void> {
+	const params = new URLSearchParams();
+	if (onlySessionId) params.set("onlySession", onlySessionId);
+	if (options?.abortActive) params.set("abortActive", "true");
+	const query = params.toString();
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(id)}${query ? `?${query}` : ""}`, { method: "DELETE" });
 	if (!res.ok) {
-		const body = (await res.json().catch(() => null)) as { error?: string } | null;
+		const body = (await res.json().catch(() => null)) as { error?: string; code?: string; activeTurnCount?: number } | null;
+		if (res.status === 409) {
+			throw new RoomDeleteConflictError(body?.error ?? `delete room failed: ${res.status}`, body?.code, body?.activeTurnCount);
+		}
 		throw new Error(body?.error ?? `delete room failed: ${res.status}`);
 	}
 }
@@ -2490,15 +2405,15 @@ export async function createRoomSession(
 	roomId: string,
 	goal?: { goal: string; completionBoundary: string; reviewMode?: "manager" | "independent"; reviewerModel?: string },
 	context?: { workspaceId: string | null; cwdSnapshot: string },
-): Promise<SessionSummary & { reused?: boolean }> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${roomId}/sessions`, {
+): Promise<SessionSummary & { reused?: boolean; roomSessionId?: string }> {
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions`, {
 		method: "POST",
 		headers: { "content-type": "application/json", ...(goal ? { "Idempotency-Key": operationKey("room-goal") } : {}) },
 		body: JSON.stringify(goal ?? { reuseEmpty: true, ...(context ? { expectedWorkspaceId: context.workspaceId, expectedCwdSnapshot: context.cwdSnapshot } : {}) }),
 	});
-	const body = await res.json() as { session: SessionSummary; reused?: boolean; error?: string };
+	const body = await res.json() as { session: SessionSummary; reused?: boolean; roomSessionId?: string; error?: string };
 	if (!res.ok) throw new Error(body.error ?? `create room session failed: ${res.status}`);
-	return { ...body.session, reused: body.reused };
+	return { ...body.session, reused: body.reused, ...(body.roomSessionId ? { roomSessionId: body.roomSessionId } : {}) };
 }
 
 /** Reserve one Manager Session and submit its first message as one retryable operation. */
@@ -2683,19 +2598,27 @@ export async function setActiveRoomSession(roomId: string, sessionId: string): P
 }
 
 /** Delete a pi session inside a window (the last one is protected). */
-export async function deleteRoomSession(roomId: string, sessionId: string): Promise<void> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${roomId}/sessions/${sessionId}`, {
+export async function deleteRoomSession(
+	roomId: string,
+	sessionId: string,
+	options?: { abortActive?: boolean },
+): Promise<void> {
+	const query = options?.abortActive ? "?abortActive=true" : "";
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(sessionId)}${query}`, {
 		method: "DELETE",
 	});
 	if (!res.ok) {
-		const body = (await res.json().catch(() => null)) as { error?: string } | null;
+		const body = (await res.json().catch(() => null)) as { error?: string; code?: string; activeTurnCount?: number } | null;
+		if (res.status === 409) {
+			throw new RoomDeleteConflictError(body?.error ?? `delete room session failed: ${res.status}`, body?.code, body?.activeTurnCount);
+		}
 		throw new Error(body?.error ?? `delete room session failed: ${res.status}`);
 	}
 }
 
 /** Rename a session inside a window without changing the window name. */
 export async function renameRoomSession(roomId: string, sessionId: string, name: string): Promise<RoomSession> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${roomId}/sessions/${sessionId}`, {
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(sessionId)}`, {
 		method: "PATCH",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ name }),
@@ -2782,20 +2705,6 @@ export async function forkRoomSession(roomId: string, roomSessionId: string, opt
 	return { roomSessionId: body!.roomSessionId!, managerAgentSessionId: body!.managerAgentSessionId! };
 }
 
-export async function fetchForkTargets(roomId: string, roomSessionId: string): Promise<Array<{ eventId: string; seq: number; kind: string; contentPreview: string; createdAt: string; hasAttachments: boolean }>> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/fork-targets`);
-	const body = (await res.json().catch(() => null)) as { targets?: Array<{ eventId: string; seq: number; kind: string; contentPreview: string; createdAt: string; hasAttachments: boolean }>; error?: string } | null;
-	if (!res.ok) throw new Error(body?.error ?? `load fork targets failed: ${res.status}`);
-	return body?.targets ?? [];
-}
-
-export async function searchRoomEvents(roomId: string, roomSessionId: string, query: string, limit = 20): Promise<Array<{ eventId: string; seq: number; kind: string; content: string; createdAt: string }>> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/search?q=${encodeURIComponent(query)}&limit=${limit}`);
-	const body = (await res.json().catch(() => null)) as { hits?: Array<{ eventId: string; seq: number; kind: string; content: string; createdAt: string }>; error?: string } | null;
-	if (!res.ok) throw new Error(body?.error ?? `search room events failed: ${res.status}`);
-	return body?.hits ?? [];
-}
-
 export async function cancelQueuedRoomInput(roomId: string, roomSessionId: string, operationId: string): Promise<void> {
 	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/queued-inputs/${encodeURIComponent(operationId)}`, {
 		method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "cancel" }),
@@ -2810,12 +2719,65 @@ export async function markRoomSessionRead(roomId: string, roomSessionId: string)
 	await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/read`, { method: "POST" }).catch(() => undefined);
 }
 
-export async function abortRoomTurn(roomId: string, roomSessionId: string): Promise<void> {
-	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/abort`, { method: "POST" });
+export async function abortRoomTurn(roomId: string, roomSessionId: string, turnId?: string): Promise<void> {
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/abort`, {
+		method: "POST",
+		...(turnId ? { headers: { "content-type": "application/json" }, body: JSON.stringify({ turnId }) } : {}),
+	});
 	if (!res.ok) {
 		const body = (await res.json().catch(() => null)) as { error?: string } | null;
 		throw new Error(body?.error ?? `abort room turn failed: ${res.status}`);
 	}
+}
+
+export async function steerRoomTurn(
+	roomId: string,
+	roomSessionId: string,
+	input: { content: string; turnId?: string },
+): Promise<{ ok: true; turnId: string; delivery: "steer" }> {
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/steer`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(input),
+	});
+	const body = (await res.json().catch(() => null)) as { ok?: boolean; turnId?: string; delivery?: "steer"; error?: string; code?: string } | null;
+	if (!res.ok) throw Object.assign(new Error(body?.error ?? `steer room turn failed: ${res.status}`), { code: body?.code, status: res.status });
+	return { ok: true, turnId: body!.turnId!, delivery: "steer" };
+}
+
+export interface RoomTurnProcessResponse {
+	kind: "agent_session" | "delegation_timeline";
+	turnId: string;
+	agentId: string;
+	agentSessionId: string;
+	delegationId?: string;
+	status: string;
+	sliceUnavailable?: boolean;
+	durationMs?: number;
+	toolSummary?: {
+		totalCalls: number;
+		byCategory: Record<"command" | "read" | "write" | "search" | "other", number>;
+	};
+	messages?: Array<{
+		id: string;
+		role: string;
+		content: unknown;
+		toolCallId?: string;
+		toolName?: string;
+		isError?: boolean;
+		stopReason?: string;
+		errorMessage?: string;
+		durationMs?: number;
+		details?: unknown;
+		timestamp?: string | number;
+	}>;
+}
+
+export async function fetchRoomTurnProcess(roomId: string, roomSessionId: string, turnId: string): Promise<RoomTurnProcessResponse> {
+	const res = await fetch(`${SERVER_URL}/api/rooms/${encodeURIComponent(roomId)}/sessions/${encodeURIComponent(roomSessionId)}/turns/${encodeURIComponent(turnId)}/process`);
+	const body = (await res.json().catch(() => null)) as (RoomTurnProcessResponse & { error?: string }) | null;
+	if (!res.ok) throw new Error(body?.error ?? `load turn process failed: ${res.status}`);
+	return body!;
 }
 
 export async function closeUnknownRoomTurn(roomId: string, roomSessionId: string, turnId: string, reason?: string): Promise<void> {
@@ -2873,14 +2835,6 @@ export interface InteractionView {
 export interface InteractionDelegationView {
 	goalId?: string;
 	workerStarted: boolean;
-}
-
-/** 列出窗口下的审批卡（页面刷新/对账恢复）。 */
-export async function listInteractions(windowId?: string): Promise<InteractionView[]> {
-	const qs = windowId ? `?windowId=${encodeURIComponent(windowId)}` : "";
-	const res = await fetch(`${SERVER_URL}/api/interactions${qs}`);
-	if (!res.ok) throw new Error(`list interactions failed: ${res.status}`);
-	return ((await res.json()) as { interactions: InteractionView[] }).interactions;
 }
 
 /** 单个审批卡（含 delegation，供刷新恢复）。 */
@@ -2959,11 +2913,6 @@ export async function getWebResearchSettings():Promise<WebResearchView> {
 }
 export async function saveWebResearchSettings(value:{expectedRevision:number;settings:WebResearchConfig;keys?:Partial<Record<WebSearchProvider,string>>;grants?:Record<string,WebResearchGrant>}):Promise<WebResearchView> {
  const result=await knowledgeResponse<WebResearchView>(await fetch(`${SERVER_URL}/api/settings/web-research`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(value)}));
- publishWebResearchChange(result.revision);
- return result;
-}
-export async function testWebResearchProvider(provider:WebSearchProvider):Promise<WebResearchView> {
- const result=await knowledgeResponse<WebResearchView>(await fetch(`${SERVER_URL}/api/settings/web-research/${provider}/test`,{method:"POST"}));
  publishWebResearchChange(result.revision);
  return result;
 }

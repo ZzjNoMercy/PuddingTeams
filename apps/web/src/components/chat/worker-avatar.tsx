@@ -174,7 +174,9 @@ export function MemberStack({
 			title={members.map((m) => agentDisplayName(m)).join("、")}
 		>
 			{shown.map((m) => (
-				<WorkerAvatar key={m.name} name={m.name} size={cell} />
+				m.name === "manager"
+					? <ManagerAvatar key="manager" size={cell} />
+					: <WorkerAvatar key={m.name} name={m.name} size={cell} />
 			))}
 			{overflow ? (
 				<span

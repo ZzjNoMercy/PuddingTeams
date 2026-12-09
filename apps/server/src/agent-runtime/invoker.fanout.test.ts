@@ -273,9 +273,10 @@ test("T06 重启对账: A 的本地待审批 Run 在 B 停放期间失效，不�
 	const beforeApp = Fastify();
 	registerInteractionsRoutes(beforeApp, runtime, invoker, teams);
 	try {
-		const pendingBefore = await beforeApp.inject({ method: "GET", url: `/api/interactions?windowId=${window.id}` });
+		const pendingBefore = await beforeApp.inject({ method: "GET", url: `/api/interactions/${interactionId}` });
 		assert.equal(pendingBefore.statusCode, 200, pendingBefore.body);
-		assert.equal(pendingBefore.json().interactions.some((item: { id: string }) => item.id === interactionId), true);
+		assert.equal(pendingBefore.json().interaction.status, "pending");
+		assert.equal((await runtime.listInteractions(window.id)).some((item) => item.id === interactionId && item.status === "pending"), true);
 	} finally { await beforeApp.close(); }
 	await teams.replaceWindowWorkspace("solo", projectB.id, "manager-sess-b");
 	const restoredTeams = new TeamsStore({ state: dir, assets: dir, managedWorkspaces: path.join(dir, "managed") }, dir);
@@ -311,9 +312,7 @@ test("T06 重启对账: A 的本地待审批 Run 在 B 停放期间失效，不�
 	const app = Fastify();
 	registerInteractionsRoutes(app, restoredRuntime, restoredInvoker, restoredTeams);
 	try {
-		const pending = await app.inject({ method: "GET", url: "/api/interactions" });
-		assert.equal(pending.statusCode, 200, pending.body);
-		assert.equal(pending.json().interactions.some((item: { id: string }) => item.id === interactionId), false);
+		assert.equal((await restoredRuntime.listInteractions()).some((item) => item.id === interactionId && item.status === "pending"), false);
 		const history = await app.inject({ method: "GET", url: `/api/interactions/${interactionId}` });
 		assert.equal(history.statusCode, 200, history.body);
 		assert.equal(history.json().interaction.status, "expired");

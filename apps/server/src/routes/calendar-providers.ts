@@ -1,11 +1,13 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { sendDomainError, standardDomainStatus } from "../platform/domain-error.js";
 import { CalendarProviderError, CalendarProviderRegistry } from "../calendar/providers.js";
 
-function failure(reply: FastifyReply, error: unknown) {
-	const known = error instanceof CalendarProviderError;
-	const code = known ? error.code : "unavailable";
-	return reply.code(code === "not_found" ? 404 : code === "invalid_input" ? 400 : code === "not_configured" || code === "authorization_required" ? 401 : code === "permission_required" ? 403 : 502).send({ code, error: known ? error.message : "日历来源暂不可用，请重试" });
-}
+const failure = (reply: FastifyReply, error: unknown) =>
+	sendDomainError(reply, error instanceof CalendarProviderError ? error : new Error("日历来源暂不可用，请重试"), {
+		statusForCode: (code) => code === "unavailable" ? 502 : standardDomainStatus(code),
+		fallbackStatus: 502,
+		fallbackCode: "unavailable",
+	});
 export function registerCalendarProviderRoutes(app: FastifyInstance, registry: CalendarProviderRegistry) {
 	app.addHook("onRequest", async (req, reply) => { if (req.url.startsWith("/api/calendar/providers")) reply.header("Cache-Control", "no-store"); });
 	app.get("/api/calendar/providers", async () => ({ providers: registry.list() }));

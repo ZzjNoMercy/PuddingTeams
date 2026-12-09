@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { SerialQueue, writeAtomicJson } from "./atomic-json.js";
 
 export type SessionWorkStatus = "active" | "resolved" | "cancelled" | "superseded";
 export type GoalExecutionStatus = "idle" | "running" | "waiting_human" | "interrupted" | "recovering" | "reviewing";
@@ -412,7 +413,7 @@ function deriveReady(plan: GoalWorkPlan): void {
 
 export class WorkStateStore {
 	private readonly file: string;
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	private nativeExecutionReader?: (sessionId: string, goalId: string, itemId: string) => Promise<import("../pi-bridge/native-tool-execution.js").NativeExecution[]>;
 	setNativeExecutionReader(reader: NonNullable<WorkStateStore["nativeExecutionReader"]>): void { this.nativeExecutionReader = reader; }
 	private operationRetentionDays = 30;
@@ -445,9 +446,7 @@ export class WorkStateStore {
 		}
 	}
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(fn, fn);
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
+		return this.queue.run(fn);
 	}
 	private async load(): Promise<WorkStateFile> {
 		try {
@@ -459,10 +458,8 @@ export class WorkStateStore {
 			return { version: 6, states: {}, decisions: {}, operations: {}, outbox: {} };
 		}
 	}
-	private async write(data: WorkStateFile): Promise<void> {
-		const temp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-		await writeFile(temp, JSON.stringify(data, null, 2) + "\n", "utf8");
-		await rename(temp, this.file);
+	private write(data: WorkStateFile): Promise<void> {
+		return writeAtomicJson(this.file, data, { pretty: true, fsync: false, dirSync: false, exclusive: false });
 	}
 	private opKey(sessionId: string, operationId: string, goalId?: string): string { return `${goalId ?? sessionId}:${operationId}` }
 	private replay<T>(data: WorkStateFile, sessionId: string, operationId: string, kind: string, payload: unknown, goalId?: string): T | undefined {
@@ -1604,7 +1601,7 @@ export class WorkStateStore {
 	}
 	async reconcileDelegations(delegations: Array<{
 		id: string; managerSessionId: string; goalId?: string; workItemId?: string; goalEpoch?: number;
-		purpose?: "execution" | "verification" | "knowledge_compile";
+		purpose?: "execution" | "verification";
 		executionState: "admitted" | "waiting_admission" | "running" | "waiting_input" | "reported_completed" | "reported_failed" | "cancel_requested" | "reconciling" | "cancelled" | "observation_lost"; revision: number; updatedAt: string;
 		receipt?: ExecutionReceipt;
 		result?: unknown;

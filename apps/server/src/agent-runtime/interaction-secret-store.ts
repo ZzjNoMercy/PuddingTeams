@@ -4,9 +4,9 @@ import {
 	randomBytes,
 	type CipherKey,
 } from "node:crypto";
-import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises";
+import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { SerialQueue, writeAtomicJson } from "../store/atomic-json.js";
 
 interface SecretsFile {
 	version: number;
@@ -31,7 +31,7 @@ const PAYLOAD_PREFIX = "v1.";
 export class InteractionSecretStore {
 	private key: CipherKey | null = null;
 	private filePromise: Promise<SecretsFile> | null = null;
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	private readonly keyFile: string;
 	private readonly secretsFile: string;
 
@@ -47,12 +47,7 @@ export class InteractionSecretStore {
 	}
 
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(fn, fn);
-		this.queue = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
+		return this.queue.run(fn);
 	}
 
 	private async encryptionKey(): Promise<CipherKey> {
@@ -89,10 +84,7 @@ export class InteractionSecretStore {
 	}
 
 	private async writeFile(data: SecretsFile): Promise<void> {
-		await mkdir(this.dir, { recursive: true });
-		const tmp = `${this.secretsFile}.${randomUUID().slice(0, 8)}.tmp`;
-		await writeFile(tmp, JSON.stringify(data, null, 2) + "\n", "utf-8");
-		await rename(tmp, this.secretsFile);
+		await writeAtomicJson(this.secretsFile, data, { pretty: true, fsync: false, dirSync: false, exclusive: false });
 		// L2：密文文件同样收紧到 0600（§7.2）。
 		await chmod(this.secretsFile, 0o600).catch(() => undefined);
 		this.filePromise = Promise.resolve(data);

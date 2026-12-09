@@ -4,7 +4,7 @@ import { KnowledgeJobCard } from "./knowledge-job-card";
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { createContext, type ComponentProps, type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, type ComponentProps, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CircleAlertIcon, CopyIcon, ExternalLinkIcon, FilePenIcon, FileSearchIcon, FileTextIcon, FolderIcon, HistoryIcon, ListTreeIcon, PauseIcon, PlayIcon, RotateCcwIcon, SquareIcon, SquareTerminalIcon, UserPlusIcon, UsersIcon, WrenchIcon } from "lucide-react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
@@ -30,11 +30,13 @@ import { formatTokens } from "@/lib/session-stats";
 import { toolSummary } from "@/lib/tool-summary";
 import { formatThinkingDuration } from "@/lib/thinking-timing";
 import { cancelDelegation, getKnowledgeSelection, listKnowledgeBindings, openRoomFile, readKnowledgeNote, type KnowledgeBindingSummary } from "@/lib/api";
+import { extractMessageFileRefs, isHtmlFilePath, resolveMessageLocalPath } from "@/lib/message-file-refs";
 import type { ChatMessage, ToolCallView, WindowType } from "@/lib/types";
 import { toast } from "sonner";
+import { HtmlPreviewDialog, MessageFileChips } from "./html-preview-dialog";
 import { ManagerAvatar, WorkerAvatar } from "./worker-avatar";
 import { InteractionCard } from "./interaction-card";
-import { useWorkerProcessDrawer } from "./worker-process-context";
+import { useWorkerProcessDrawer, WorkerProcessProvider } from "./worker-process-context";
 
 const TOOL_STATUS_LABEL: Record<ToolCallView["status"], string> = {
 	pending: "待运行",
@@ -57,7 +59,12 @@ function toolCallIcon(name: string) {
 	return undefined;
 }
 
-const RoomFileContext = createContext<{ roomId: string; sessionId?: string } | undefined>(undefined);
+const RoomFileContext = createContext<{
+	roomId: string;
+	sessionId?: string;
+	onPreviewHtml?: (localPath: string) => void;
+	resolvePath?: (localPath: string) => string;
+} | undefined>(undefined);
 
 type QuickActionDraft = (content: string) => void;
 const CanDelegateContext = createContext(true);
@@ -254,12 +261,20 @@ function ChatMarkdownLink({ href = "", children, node, ...props }: ComponentProp
 	}
 	const localPath = localPathFromHref(href);
 	if (localPath && fileContext) {
+		const resolved = fileContext.resolvePath ? fileContext.resolvePath(localPath) : localPath;
+		const canPreviewHtml = Boolean(fileContext.onPreviewHtml && isHtmlFilePath(resolved));
 		return (
 			<button
 				type="button"
 				className="home-local-file-link"
-				title={`打开本地文件：${localPath}`}
-				onClick={() => void openLocalPath(fileContext.roomId, localPath, fileContext.sessionId, router.push)}
+				title={canPreviewHtml ? `在线预览 HTML：${resolved}` : `打开本地文件：${resolved}`}
+				onClick={() => {
+					if (canPreviewHtml && fileContext.onPreviewHtml) {
+						fileContext.onPreviewHtml(resolved);
+						return;
+					}
+					void openLocalPath(fileContext.roomId, resolved, fileContext.sessionId, router.push);
+				}}
 			>
 				{children}
 			</button>
@@ -283,12 +298,20 @@ function ChatInlineCode({ children, node, ...props }: ComponentProps<"code"> & {
 	}
 	const localPath = text ? localPathFromInlineCode(text) : undefined;
 	if (localPath && fileContext) {
+		const resolved = fileContext.resolvePath ? fileContext.resolvePath(localPath) : localPath;
+		const canPreviewHtml = Boolean(fileContext.onPreviewHtml && isHtmlFilePath(resolved));
 		return (
 			<button
 				type="button"
 				className="home-local-path-code"
-				title={`用系统默认应用打开：${localPath}`}
-				onClick={() => void openLocalPath(fileContext.roomId, localPath, fileContext.sessionId, router.push)}
+				title={canPreviewHtml ? `在线预览 HTML：${resolved}` : `用系统默认应用打开：${resolved}`}
+				onClick={() => {
+					if (canPreviewHtml && fileContext.onPreviewHtml) {
+						fileContext.onPreviewHtml(resolved);
+						return;
+					}
+					void openLocalPath(fileContext.roomId, resolved, fileContext.sessionId, router.push);
+				}}
 			>
 				<code {...props}>{children}</code>
 			</button>
@@ -334,6 +357,79 @@ const chatStreamdownProps = {
 	...streamdownPlugins,
 	components: { a: ChatMarkdownLink, inlineCode: ChatInlineCode, img: ChatMarkdownImage },
 };
+
+/**
+ * 单聊与群聊共用的富文本消息渲染器：
+ * - 自动绑定本地文件点击（inlineCode / markdown link）、HTML 沙箱在线预览与缩略图放大；
+ * - 解析代码块目录树与路径引用，在正文下方附带一键「预览 HTML / 打开文件」快捷条，
+ *   并把正文里裸写的 `index.html` 解析到目录树中的完整路径。
+ */
+export function ChatRichResponse({
+	roomId,
+	sessionId,
+	content,
+	className = "home-message-response",
+	showFileChips = true,
+	extraFileRefs,
+}: {
+	roomId?: string;
+	sessionId?: string;
+	content: string;
+	className?: string;
+	showFileChips?: boolean;
+	extraFileRefs?: Array<{ name: string; path: string; kind?: string }>;
+}) {
+	const parentFileContext = useContext(RoomFileContext);
+	const effectiveRoomId = roomId ?? parentFileContext?.roomId ?? "";
+	const effectiveSessionId = sessionId ?? parentFileContext?.sessionId;
+	const [previewHtmlPath, setPreviewHtmlPath] = useState<string | null>(null);
+
+	const fileRefs = useMemo(() => {
+		const extracted = extractMessageFileRefs(content);
+		if (!extraFileRefs?.length) return extracted;
+		const byPath = new Map(extracted.map((item) => [item.path, item]));
+		for (const ref of extraFileRefs) {
+			if (!ref.path || ref.kind === "delegation" || byPath.has(ref.path)) continue;
+			byPath.set(ref.path, {
+				name: ref.name || ref.path.split(/[\\/]/).pop() || ref.path,
+				path: ref.path,
+				isHtml: isHtmlFilePath(ref.path),
+			});
+		}
+		return [...byPath.values()].sort((a, b) => Number(b.isHtml) - Number(a.isHtml));
+	}, [content, extraFileRefs]);
+
+	const contextValue = useMemo(() => {
+		if (!effectiveRoomId) return parentFileContext;
+		return {
+			roomId: effectiveRoomId,
+			sessionId: effectiveSessionId,
+			onPreviewHtml: (targetPath: string) => setPreviewHtmlPath(targetPath),
+			resolvePath: (targetPath: string) => resolveMessageLocalPath(targetPath, fileRefs),
+		};
+	}, [effectiveRoomId, effectiveSessionId, fileRefs, parentFileContext]);
+
+	return (
+		<RoomFileContext.Provider value={contextValue}>
+			<MessageResponse className={className} {...chatStreamdownProps}>{content}</MessageResponse>
+			{showFileChips && effectiveRoomId && fileRefs.length > 0 ? (
+				<MessageFileChips
+					roomId={effectiveRoomId}
+					refs={fileRefs}
+					onPreviewHtml={(targetPath) => setPreviewHtmlPath(targetPath)}
+				/>
+			) : null}
+			{effectiveRoomId ? (
+				<HtmlPreviewDialog
+					open={previewHtmlPath !== null}
+					roomId={effectiveRoomId}
+					targetPath={previewHtmlPath}
+					onClose={() => setPreviewHtmlPath(null)}
+				/>
+			) : null}
+		</RoomFileContext.Provider>
+	);
+}
 
 /**
  * 执行中计时器。起算点优先用消息时间戳（工具调用发起时刻）：组件随窗口
@@ -1267,7 +1363,7 @@ function MessageBody({
 									<ModelErrorSummary messages={[message]} />
 								) : (
 									<>
-										<MessageResponse className="home-message-response" {...chatStreamdownProps}>{message.content}</MessageResponse>
+										<ChatRichResponse content={message.content} showFileChips={!message.streaming && !message.error} />
 										<ErrorTechnicalDetails detail={message.errorDetail} />
 									</>
 								)}
@@ -1659,7 +1755,7 @@ function AssistantGroupBody({
 								)))}
 								{answer && (
 									<div className="home-assistant-segment flex w-full flex-col gap-2">
-										<MessageResponse className="home-message-response" {...chatStreamdownProps}>{answer.m.content}</MessageResponse>
+										<ChatRichResponse content={answer.m.content} showFileChips={!running && !answer.m.error} />
 										{!answer.m.modelError ? <ErrorTechnicalDetails detail={answer.m.errorDetail} /> : null}
 									</div>
 								)}
@@ -1687,6 +1783,194 @@ export function AssistantGroup({ roomId, sessionId, ...props }: {
 	return (
 		<RoomFileContext.Provider value={{ roomId, sessionId }}>
 			<AssistantGroupBody {...props} />
+		</RoomFileContext.Provider>
+	);
+}
+
+/**
+ * 复刻单聊 RunProcessSection + AssistantReasoning + ToolSummaryRow 的整轮过程折叠组件，
+ * 供群聊时间线（RoomSingleReplyCard / 明细弹窗）直接内联展示私有思考与工具调用过程。
+ */
+export function NativeTurnProcess({
+	roomId,
+	sessionId,
+	running,
+	failed,
+	hasFollowing,
+	startedAt,
+	recordedMs,
+	hasProcessHint,
+	messages,
+	loading,
+	error,
+	emptyText,
+	extraProcessContent,
+	onOpenChange,
+	onOpenDelegation,
+	onOpenDelegationProcess,
+}: {
+	roomId: string;
+	sessionId?: string;
+	running: boolean;
+	failed: boolean;
+	hasFollowing: boolean;
+	startedAt: number;
+	recordedMs?: number;
+	hasProcessHint: boolean;
+	messages?: ChatMessage[];
+	loading?: boolean;
+	error?: string | null;
+	emptyText?: string;
+	extraProcessContent?: ReactNode;
+	onOpenChange?: (open: boolean) => void;
+	onOpenDelegation?: (delegationId: string) => void;
+	onOpenDelegationProcess?: () => void;
+}) {
+	const [open, setOpen] = useState(false);
+	const { rootRef, toggle } = useAnchorPreservingToggle<HTMLDivElement>();
+	const workerProcessContext = useMemo(
+		() => (onOpenDelegation ? { openWorkerProcess: (id: string) => onOpenDelegation(id) } : null),
+		[onOpenDelegation],
+	);
+	const expanded = failed || open;
+	const seconds = recordedMs === undefined ? undefined : Math.max(1, Math.round(recordedMs / 1000));
+	const collapsible = hasProcessHint || Boolean(onOpenDelegationProcess) || Boolean(extraProcessContent);
+	const interactive = collapsible && !failed;
+
+	if (!running && !failed && !collapsible && seconds === undefined) return null;
+
+	const assistantMessages = (messages ?? []).filter(
+		(m) => m.role === "assistant" && (Boolean(m.thinking) || Boolean(m.content) || Boolean(m.error) || m.toolCalls.length > 0),
+	);
+	const rawSegments = groupConsecutiveModelErrors(assistantMessages).map((group) => {
+		const m = group[group.length - 1]!;
+		return {
+			m,
+			messages: group,
+			showContent: Boolean(m.content) || Boolean(m.error),
+			// 群聊回合内所有工具调用（含委派工具）统一收进工具折叠行，不暴露在最终正文外。
+			foldCalls: m.toolCalls,
+		};
+	});
+	// 跳过最后一条纯正文终稿段（终稿已渲染在下方，避免重复展示）
+	let answerIndex = -1;
+	if (!running) {
+		for (let i = rawSegments.length - 1; i >= 0; i -= 1) {
+			const seg = rawSegments[i]!;
+			if (seg.showContent && seg.foldCalls.length === 0 && !seg.m.error) {
+				answerIndex = i;
+				break;
+			}
+		}
+	}
+	const recoveredIndex = recoveredReplyIndex(rawSegments.map((s) => s.m));
+	const segments = rawSegments.map((s, idx) => ({ ...s, recovered: idx < recoveredIndex }));
+	const hasAnySegmentDetail = segments.some(
+		(s, idx) => Boolean(s.m.thinking) || s.foldCalls.length > 0 || (s.showContent && idx !== answerIndex),
+	);
+	const hasAnyProcessBody = hasAnySegmentDetail || Boolean(extraProcessContent);
+
+	const handleToggle = () => {
+		if (!interactive) return;
+		const nextOpen = !open;
+		toggle(setOpen);
+		onOpenChange?.(nextOpen);
+	};
+
+	const body = (
+		<div ref={rootRef} className="flex w-full flex-col gap-2">
+			<button
+				type="button"
+				disabled={!interactive}
+				aria-expanded={interactive ? open : undefined}
+				onClick={handleToggle}
+				className={`flex items-center gap-2 text-sm text-muted-foreground transition-colors enabled:hover:text-foreground disabled:cursor-default ${!running && (hasFollowing || failed) ? "border-b border-border/60 pb-2" : ""}`}
+			>
+				{interactive ? (open ? (
+					<ChevronDownIcon className="size-4 shrink-0" />
+				) : (
+					<ChevronRightIcon className="size-4 shrink-0" />
+				)) : null}
+				{running ? (
+					<Shimmer as="span" duration={1}>Pudding努力中</Shimmer>
+				) : (
+					<span>{failed ? "本轮失败" : "已完成"}</span>
+				)}
+				{running ? (
+					<LiveRunDuration startedAt={startedAt} />
+				) : !failed && seconds !== undefined ? (
+					<span className="tabular-nums">· 用时 {formatThinkingDuration(seconds)}</span>
+				) : null}
+			</button>
+			{collapsible ? (
+				<Collapsible open={expanded}>
+					<CollapsibleContent>
+						<div className="flex w-full flex-col gap-2 py-1">
+							{loading && !hasAnyProcessBody ? (
+								<div className="text-xs text-muted-foreground">正在加载执行过程…</div>
+							) : error ? (
+								<div className="text-xs text-destructive">{error}</div>
+							) : onOpenDelegationProcess && !hasAnyProcessBody ? (
+								<div className="flex items-center gap-2 text-xs text-muted-foreground">
+									<span>外部 Connector 执行过程位于独立时间线。</span>
+									<button
+										type="button"
+										className="inline-flex items-center gap-1 text-foreground underline underline-offset-2"
+										onClick={onOpenDelegationProcess}
+									>
+										<ListTreeIcon className="size-3.5" />查看完整过程
+									</button>
+								</div>
+							) : hasAnyProcessBody ? (
+								<>
+									{segments.map((s, index) => {
+										const processContent = s.showContent && index !== answerIndex;
+										if (!s.m.thinking && !processContent && s.foldCalls.length === 0) return null;
+										return (
+											<div key={s.m.id} className="home-assistant-segment flex w-full flex-col gap-2">
+												{s.m.thinking && (
+													<AssistantReasoning
+														streaming={running && index === segments.length - 1}
+														thinking={s.m.thinking}
+														startedAt={s.m.timestamp}
+														className="mb-0"
+													/>
+												)}
+												{processContent && (
+													s.m.error && s.m.modelError ? (
+														<ModelErrorSummary messages={s.messages} recovered={s.recovered} />
+													) : (
+														<MessageResponse className="home-message-response" {...chatStreamdownProps}>{s.m.content}</MessageResponse>
+													)
+												)}
+												{!s.m.modelError ? <ErrorTechnicalDetails detail={s.m.errorDetail} /> : null}
+												{s.foldCalls.length > 0 && (
+													<ToolSummaryRow
+														calls={s.foldCalls}
+														windowType="solo"
+														timestamp={s.m.timestamp}
+													/>
+												)}
+											</div>
+										);
+									})}
+									{extraProcessContent}
+								</>
+							) : (
+								<div className="text-xs text-muted-foreground">{emptyText ?? "本轮无额外思考或工具调用。"}</div>
+							)}
+						</div>
+					</CollapsibleContent>
+				</Collapsible>
+			) : null}
+		</div>
+	);
+
+	return (
+		<RoomFileContext.Provider value={{ roomId, sessionId }}>
+			{workerProcessContext ? (
+				<WorkerProcessProvider value={workerProcessContext}>{body}</WorkerProcessProvider>
+			) : body}
 		</RoomFileContext.Provider>
 	);
 }

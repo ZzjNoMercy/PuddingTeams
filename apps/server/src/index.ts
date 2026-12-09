@@ -1,4 +1,3 @@
-import { registerLegacyDataDiagnostics } from "./routes/legacy-data-diagnostics.js";
 import { registerLogDiagnostics } from "./routes/diagnostics-log.js";
 import { NativeInput } from "./pi-bridge/native-input.js";
 import { SessionForks } from "./agent-runtime/session-forks.js";
@@ -83,9 +82,6 @@ import { KnowledgeObservationService } from "./knowledge/observation.js";
 import { KnowledgeSearchIndex } from "./knowledge/search-index.js";
 import { KnowledgeProbeStore } from "./knowledge/probes.js";
 import { KnowledgePlanStore } from "./knowledge/plans.js";
-import { CompileJobStore } from "./knowledge/compile-jobs.js";
-import { createCompileAdmission } from "./knowledge/compile-admission.js";
-import { syncCandidateBatches } from "./knowledge/wiki/candidate-sync.js";
 import { ReviewStore } from "./knowledge/wiki/review-store.js";
 import { PublishJournal } from "./knowledge/wiki/publish-journal.js";
 import { MarkdownWikiPublisher } from "./knowledge/wiki/publisher-markdown.js";
@@ -101,7 +97,7 @@ import { CalendarStore } from "./calendar/store.js";
 import { CalendarService } from "./calendar/service.js";
 import { calendarExtension, calendarTools } from "./calendar/tools.js";
 import { setInteractionStatus, type InteractionStatusDeps } from "./knowledge/interaction-status.js";
-import { registerWikiRoutes, resolveCodexCompileCommand } from "./routes/wiki.js";
+import { registerWikiRoutes } from "./routes/wiki.js";
 import { localViewerIdentity } from "./routes/identity.js";
 import { KnowledgeSelectionStore } from "./knowledge/selections.js";
 import { KnowledgeRuntimeService } from "./knowledge/runtime-service.js";
@@ -278,7 +274,6 @@ const feishuBroker = await startFeishuBroker(feishuConnection);
 catalog.setConnection("lark-cli", feishuBroker.service);
 registerFeishuRoutes(app, feishuConnection);
 app.addHook("onClose", async () => { await feishuBroker.close(); });
-const compileJobs = new CompileJobStore(paths.knowledgeState);
 const reviewStore = new ReviewStore(paths.knowledgeReviews);
 const knowledgeRegistry = new KnowledgeBindingRegistry(paths.knowledgeState);
 const knowledgeObjects = new KnowledgeObjectStore(paths.knowledgeObjects);
@@ -350,8 +345,6 @@ const runtime: AgentRuntime = new AgentRuntime(
 	artifacts,
 	delegationTimelines,
 	workspaceExecution,
-	createCompileAdmission({ jobs: compileJobs, bindings: knowledgeRegistry, acceptance: knowledgeAcceptance,
-		observation: knowledgeObservation, objects: knowledgeObjects, teams, extensions: extensionRegistry }),
 );
 runtime.setWorkspaceOwnerClosedResolver((owner) => isWorkspaceOwnerClosed(workStates, owner));
 const invoker = new AgentInvoker(
@@ -401,15 +394,28 @@ store.setActivityLog(({ sessionId, kind, ...fields }) => {
 	else if (kind === "compaction") app.log.info({ sessionId, ...fields }, "上下文压缩");
 	else app.log.info({ sessionId, ...fields }, "会话轮次完成");
 });
+const resolveDefaultMemory = async (ownerId: string) => {
+	const memory = await memorySetup.status(ownerId);
+	return memory.status === "configured" ? {
+		bindingId: memory.binding.id,
+		assertCurrent: async () => {
+			const current = await memorySetup.status(ownerId);
+			if (current.status !== "configured" || current.binding.id !== memory.binding.id) throw new Error("默认 memory 已变化，请重新开始本轮");
+		},
+	} : undefined;
+};
+const chatSourceCallbacks = (sessionId: string, ownerId: string) => ({
+	listSourceMessages: async () => chatKnowledgeIntakes.messages(await store.open(sessionId), ownerId),
+	resolveSources: async (toolCallId?: string, ids?: string[]) => ids
+		? chatKnowledgeIntakes.resolveMessages(await store.open(sessionId), ownerId, ids)
+		: chatKnowledgeIntakes.resolve(await store.open(sessionId), ownerId, { toolCallId }),
+});
 // Manager 即知识整理负责人（无知识管家委派）：完整知识面 + 候选管线直接挂到
 // manager 会话，素材解析与 direct 直派共用 chatKnowledgeIntakes 链路。
 knowledgeRuntime.setManagerCuration((surface, scope) => wikiCurator.workerSurface(surface, {
 	ownerId: scope.ownerId, windowId: scope.windowId, sessionId: scope.sessionId,
 	operationId: `native:${scope.sessionId}:manager`,
-	listSourceMessages: async () => chatKnowledgeIntakes.messages(await store.open(scope.sessionId), scope.ownerId),
-	resolveSources: async (toolCallId, ids) => ids
-		? chatKnowledgeIntakes.resolveMessages(await store.open(scope.sessionId), scope.ownerId, ids)
-		: chatKnowledgeIntakes.resolve(await store.open(scope.sessionId), scope.ownerId, { toolCallId }),
+	...chatSourceCallbacks(scope.sessionId, scope.ownerId),
 }, "wiki"));
 const messageOperations = new MessageSubmissionOperations(path.join(paths.state, "message-submission-operations"));
 const nativeInputController = new NativeInput(store,messageOperations,chatKnowledgeIntakes);
@@ -456,11 +462,8 @@ invoker.setKnowledgeRuntime(async (agent, ctx, _message) => {
 	const sessionId = delegation?.managerSessionId;
 	const surface = await knowledgeRuntime.forSession(sessionId ?? "");
 	const scope = sessionId ? await knowledgeRuntime.scopeForSession(sessionId) : undefined;
-	const memory = await memorySetup.status(localViewerIdentity().user.id);
-	const defaultMemory = memory.status === "configured" ? { bindingId: memory.binding.id, assertCurrent: async () => {
-		const current = await memorySetup.status(localViewerIdentity().user.id);
-		if (current.status !== "configured" || current.binding.id !== memory.binding.id) throw new Error("默认 memory 已变化，请重新开始本轮");
-	} } : undefined;
+	const ownerId = localViewerIdentity().user.id;
+	const defaultMemory = await resolveDefaultMemory(ownerId);
 	const direct = Boolean(delegation?.operationId && delegation.managerToolCallId === directTaskId(delegation.operationId));
 	const curatedSurface = scope ? wikiCurator.workerSurface(surface, { ...scope, operationId: ctx.operationId ?? ctx.delegationId ?? scope.sessionId,
 		...(direct ? { listSourceMessages: async () => chatKnowledgeIntakes.messages(await store.open(scope.sessionId), scope.ownerId) } : {}),
@@ -473,18 +476,15 @@ invoker.setKnowledgeRuntime(async (agent, ctx, _message) => {
 			return chatKnowledgeIntakes.resolve(session, scope.ownerId, direct ? { operationId: delegation!.operationId } : { toolCallId: delegation?.managerToolCallId });
 		} }, agent.builtinId, defaultMemory) : surface;
 	if (agent.builtinId === "wiki") return curatedSurface;
-	const ordinary = withReadLater(curatedSurface, localViewerIdentity().user.id, readLaterStore, readLaterCapture);
+	const ordinary = withReadLater(curatedSurface, ownerId, readLaterStore, readLaterCapture);
 	return { ...ordinary, tools: [...ordinary.tools, ...calendarTools(calendarService, () => calendarScope(sessionId ?? ""))] };
 });
-store.setNativeKnowledgeSurface(async(sessionId,agent,operationId)=>{
- const surface=await knowledgeRuntime.forSession(sessionId),scope=await knowledgeRuntime.scopeForSession(sessionId);
- if(!scope)return surface;
- const memory=await memorySetup.status(scope.ownerId);
- const defaultMemory=memory.status==="configured"?{bindingId:memory.binding.id,assertCurrent:async()=>{const current=await memorySetup.status(scope.ownerId);if(current.status!=="configured"||current.binding.id!==memory.binding.id)throw new Error("默认 memory 已变化，请重新开始本轮");}}:undefined;
- const curated=wikiCurator.workerSurface(surface,{...scope,operationId,
-  listSourceMessages:async()=>chatKnowledgeIntakes.messages(await store.open(sessionId),scope.ownerId),
-  resolveSources:async(toolCallId,ids)=>ids?chatKnowledgeIntakes.resolveMessages(await store.open(sessionId),scope.ownerId,ids):chatKnowledgeIntakes.resolve(await store.open(sessionId),scope.ownerId,{toolCallId})},agent.builtinId,defaultMemory);
- return agent.builtinId==="wiki"?curated:withReadLater(curated,scope.ownerId,readLaterStore,readLaterCapture);
+store.setNativeKnowledgeSurface(async (sessionId, agent, operationId) => {
+	const surface = await knowledgeRuntime.forSession(sessionId), scope = await knowledgeRuntime.scopeForSession(sessionId);
+	if (!scope) return surface;
+	const defaultMemory = await resolveDefaultMemory(scope.ownerId);
+	const curated = wikiCurator.workerSurface(surface, { ...scope, operationId, ...chatSourceCallbacks(sessionId, scope.ownerId) }, agent.builtinId, defaultMemory);
+	return agent.builtinId === "wiki" ? curated : withReadLater(curated, scope.ownerId, readLaterStore, readLaterCapture);
 });
 const extensionMutationJournal = new ExtensionMutationJournal(path.join(paths.state, "extension-mutation-pending.json"));
 const recoveredExtensionAgents = await extensionMutationJournal.recover(async (name) => {
@@ -644,12 +644,6 @@ invoker.setReplacementStateGuard(async (original, replacement, agent, replacemen
 // 已确认的本地中断补写 manager 会话——有真实工具调用的补合成 toolResult
 // （manager 下次运行能看到失败原因并重新决策）；direct 直派链路（
 // managerToolCallId 是 taskId、会话里没有 toolCall）改补一张失败结果卡。
-// A local compiler from a previous process must never retain authority to
-// promote its staging tree. Fence the durable Job before normal Run recovery.
-const interruptedCompileJobs = await compileJobs.failInterrupted();
-if (interruptedCompileJobs.length > 0) app.log.warn({ count: interruptedCompileJobs.length }, "fenced interrupted knowledge compile jobs");
-const syncedWikiCandidates = await syncCandidateBatches({ jobs: compileJobs, reviews: reviewStore });
-if (syncedWikiCandidates.unavailable.length > 0) app.log.warn(syncedWikiCandidates, "wiki candidate promotion requires repair");
 // 发布对账包含 approve 落账后、journal 创建前的崩溃空窗。
 const reconciledPublications = await wikiPublisher.reconcileInterrupted();
 if (reconciledPublications.length > 0) app.log.warn({ count: reconciledPublications.length }, "reconciled interrupted wiki publish operations");
@@ -813,7 +807,6 @@ await registerChatRoutes(app, store, teams, workStates, uploads, invoker, {
 	delegations,
 }, nativeInputController);
 registerIdentityRoutes(app, localViewerIdentity, paths);
-registerLegacyDataDiagnostics(app, paths.state);
 registerLogDiagnostics(app, {
 	logFile: process.env.PUDDINGTEAMS_LOG_FILE,
 	home: paths.home,
@@ -878,27 +871,11 @@ registerKnowledgeRoutes(app, knowledgeRegistry, {
 	setInteractionStatus: interactionStatusHandler,
 	audit: knowledgeAudit,
 });
-// T30/T31 W1：知识库编译生产入口。取消复用 Runtime 的 Delegation 取消机制。
+// Wiki 审核批次与发布操作接口。
 registerWikiRoutes(app, {
-	jobs: compileJobs,
 	bindings: knowledgeRegistry,
-	acceptance: knowledgeAcceptance,
-	observation: knowledgeObservation,
 	objects: knowledgeObjects,
-	teams,
-	resolveDriver: (agentId) => invoker.driverFor(agentId),
-	attestCompiler: (driver) => extensionRegistry.attestBundledDriver("codex", driver),
-	resolveCommand: () => resolveCodexCompileCommand(),
-	runCompileJob: async (jobId) => {
-		const result = await runtime.runCompileJob(jobId);
-		const sync = await syncCandidateBatches({ jobs: compileJobs, reviews: reviewStore });
-		if (sync.unavailable.length > 0) app.log.warn(sync, "wiki candidate promotion requires repair");
-		return result;
-	},
-	cancelDelegation: (delegationId, ctx) => runtime.cancel(delegationId, ctx),
-	compileRoot: path.join(paths.knowledgeCache, "compile"),
 	reviews: reviewStore,
-	// T40/T42/T44：真发布挂载点（按 binding 串行，组提交后回写账本并重建索引）。
 	publisher: wikiPublisher,
 	publications: publishJournal,
 	revisions: wikiRevisions,

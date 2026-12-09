@@ -767,6 +767,16 @@ test("系统目录选择 API 回传原生选择结果，取消不报错", async 
 	assert.deepEqual(cancelled.json(), { cancelled: true });
 	await cancelledStack.sessions.disposeAll();
 	await cancelledStack.app.close();
+
+	const defaultStack = await makeStack(async (initialPath) => {
+		assert.equal(initialPath, process.cwd());
+		return selectedDir;
+	});
+	const defaulted = await defaultStack.app.inject({ method: "POST", url: "/api/workspaces/pick-directory", payload: {} });
+	assert.equal(defaulted.statusCode, 200, defaulted.body);
+	assert.deepEqual(defaulted.json(), { path: realpathSync(selectedDir), cancelled: false });
+	await defaultStack.sessions.disposeAll();
+	await defaultStack.app.close();
 });
 
 test("历史 cwd 失效不阻断启动，且只有可读目录才标记为可用", async () => {

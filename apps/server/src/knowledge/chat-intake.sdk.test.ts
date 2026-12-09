@@ -86,16 +86,15 @@ test("Worker整理链路（委派）：引用原话与图片，委派不能替�
 			};
 			const fixture = curator as unknown as {
 				prepareSources(job: CuratorJob): Promise<CuratorJob>;
-				candidateContext(job: CuratorJob): Promise<unknown>;
 				assertAuthority(job: CuratorJob): Promise<void>;
 				materializeTask(job: CuratorJob): Promise<unknown>;
 			};
-			fixture.materializeTask = async job => ({ root: path.join(root, `task-${job.id}`), library: path.join(root, `task-${job.id}`, "library"),
-				sources: path.join(root, `task-${job.id}`, "sources"), pages: 0, allowedSourceIds: [], sourcesManifest: [] });
+			fixture.materializeTask = async job => ({ root: path.join(root, `task-${job.id}`), sources: path.join(root, `task-${job.id}`, "sources"),
+				targets: [{ bindingId: job.targetBindingId, library: path.join(root, `task-${job.id}`, "targets", job.targetBindingId, "library") }],
+				pages: 0, allowedSourceIds: job.sources.map(s => s.id),
+				sourcesManifest: job.sources.map(s => ({ id: s.id, kind: s.kind, mediaType: s.mediaType, title: s.title, file: `sources/${s.id}.md`, originalHash: s.originalHash })) });
 			fixture.prepareSources = async job => { await fixture.assertAuthority(job); preparationCalls++; return job; };
 			fixture.assertAuthority = async () => { if (revoked) throw new Error("知识库授权已撤销"); };
-			fixture.candidateContext = async job => ({ sources: await Promise.all(job.sources.map(async source => ({ ...source,
-				...(source.kind === "text" ? { content: (await sources.readText(job.ownerId, source.id)).text } : {}) }))) });
 			curator.submit = async job => { currentJob = { ...job, status: "no_changes" }; return currentJob; };
 			let session!: AgentSession;
 			let delegatedTask: string | undefined;
@@ -111,11 +110,11 @@ test("Worker整理链路（委派）：引用原话与图片，委派不能替�
 					try {
 						const result = await prepare.execute("worker-prepare", { bindingId: "binding", task: input.message }, undefined, undefined, {} as never);
 						const payload = JSON.parse((result.content[0] as { text: string }).text);
-						assert.equal(payload.context.sources[0].content, userInput, "委派指令不能替换冻结用户原话");
-						assert.equal(payload.context.sources[1].kind, "image");
-						assert.equal(payload.context.sources[1].originalHash, (await sources.get("owner", payload.context.sources[1].id))!.originalHash);
+						assert.equal((await sources.readText("owner", payload.task.allowedSourceIds[0])).text, userInput, "委派指令不能替换冻结用户原话");
+						assert.equal(payload.task.sourcesManifest[1].kind, "image");
+						assert.equal(payload.task.sourcesManifest[1].originalHash, (await sources.get("owner", payload.task.sourcesManifest[1].id))!.originalHash);
 						const submit = worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!;
-						await submit.execute("worker-submit", { bindingId: "binding", pages: [] }, undefined, undefined, {} as never);
+						await submit.execute("worker-submit", { bindingId: "binding" }, undefined, undefined, {} as never);
 						assert.equal(await worker.workerExecution!.shouldStop(), true);
 						const receipt = await worker.workerExecution!.finish("worker_no_submission");
 						assert.equal(receipt?.status, "completed");
@@ -179,7 +178,7 @@ test("Manager 直接整理（无知识管家委派）：原话冻结、候选提
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: `fixture-${requests.length}`, object: "chat.completion.chunk", created: 1780000000, model: "fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
 		if (toolResults === 0) { send({ role: "assistant", tool_calls: [{ index: 0, id: `prepare-${requests.length}`, type: "function", function: { name: "knowledge_prepare_candidate", arguments: JSON.stringify({ bindingId: "binding", task: "模型整理指令：虚构日期10月30日" }) } }] }); send({}, "tool_calls"); }
-		else if (toolResults === 1) { send({ role: "assistant", tool_calls: [{ index: 0, id: `submit-${requests.length}`, type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ bindingId: "binding", pages: [] }) } }] }); send({}, "tool_calls"); }
+		else if (toolResults === 1) { send({ role: "assistant", tool_calls: [{ index: 0, id: `submit-${requests.length}`, type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ bindingId: "binding" }) } }] }); send({}, "tool_calls"); }
 		else { send({ role: "assistant", content: "已提交候选，等待审核。" }); send({}, "stop"); }
 		res.end("data: [DONE]\n\n");
 	});
@@ -226,16 +225,15 @@ test("Manager 直接整理（无知识管家委派）：原话冻结、候选提
 			};
 			const fixture = curator as unknown as {
 				prepareSources(job: CuratorJob): Promise<CuratorJob>;
-				candidateContext(job: CuratorJob): Promise<unknown>;
 				assertAuthority(job: CuratorJob): Promise<void>;
 				materializeTask(job: CuratorJob): Promise<unknown>;
 			};
-			fixture.materializeTask = async job => ({ root: path.join(root, `task-${job.id}`), library: path.join(root, `task-${job.id}`, "library"),
-				sources: path.join(root, `task-${job.id}`, "sources"), pages: 0, allowedSourceIds: [], sourcesManifest: [] });
+			fixture.materializeTask = async job => ({ root: path.join(root, `task-${job.id}`), sources: path.join(root, `task-${job.id}`, "sources"),
+				targets: [{ bindingId: job.targetBindingId, library: path.join(root, `task-${job.id}`, "targets", job.targetBindingId, "library") }],
+				pages: 0, allowedSourceIds: job.sources.map(s => s.id),
+				sourcesManifest: job.sources.map(s => ({ id: s.id, kind: s.kind, mediaType: s.mediaType, title: s.title, file: `sources/${s.id}.md`, originalHash: s.originalHash })) });
 			fixture.prepareSources = async job => { await fixture.assertAuthority(job); preparationCalls++; return job; };
 			fixture.assertAuthority = async () => { if (revoked) throw new Error("知识库授权已撤销"); };
-			fixture.candidateContext = async job => ({ sources: await Promise.all(job.sources.map(async source => ({ ...source,
-				...(source.kind === "text" ? { content: (await sources.readText(job.ownerId, source.id)).text } : {}) }))) });
 			curator.submit = async job => { currentJob = { ...job, status: "no_changes" }; return currentJob; };
 			let session!: AgentSession;
 			service.setManagerCuration((surface, scope) => curator.workerSurface(surface, {
@@ -271,7 +269,7 @@ test("Manager 直接整理（无知识管家委派）：原话冻结、候选提
 			assert.equal((await sources.readText("owner", refs.sourceIds[0]!)).text, original);
 			assert.equal((await sources.get("owner", refs.sourceIds[1]!))?.kind, "image");
 			if (!revoke) {
-				assert.ok(JSON.stringify(requests[before + 1]!.messages).includes(original), "prepare 回执携带冻结用户原话");
+				assert.ok(JSON.stringify(requests[before + 1]!.messages).includes(refs.sourceIds[0]!), "prepare 回执携带冻结来源 ID");
 				assert.equal(currentJob?.status, "no_changes");
 			}
 			if (revoke) assert.match(JSON.stringify(session.messages.at(-1)), /授权已撤销/);

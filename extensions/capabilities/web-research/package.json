@@ -4,8 +4,8 @@
   "description": "Public-web search and page reading, with host-independent core and Pi adapter",
   "type": "module",
   "license": "MIT",
-  "exports": {".": "./index.mjs", "./pi": "./pi/index.mjs"},
-  "files": ["index.mjs", "core", "pi", "README.md"],
+  "exports": {"./pi": "./pi/index.mjs"},
+  "files": ["core", "pi", "README.md"],
   "pi": {"extensions": ["./pi/index.mjs"]},
   "scripts": {"test": "node --test core/*.test.mjs"},
   "peerDependencies": {"@earendil-works/pi-coding-agent": ">=1.7.0 <1.8.0"}

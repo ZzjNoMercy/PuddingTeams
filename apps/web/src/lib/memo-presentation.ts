@@ -76,7 +76,3 @@ export function canEditMemo(memo: Memo): boolean {
 export function canSelectMemo(memo: Memo): boolean {
 	return canEditMemo(memo);
 }
-
-export function sortMemosByCreatedAt(memos: readonly Memo[]): Memo[] {
-	return [...memos].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-}

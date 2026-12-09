@@ -15,7 +15,7 @@ import { NavRail } from "@/components/chat/nav-rail";
 import { QueryRouteObserver } from "@/components/chat/query-route-observer";
 import { DesktopTitlebar, toggleAppSidebar, useAppSidebarHidden } from "@/components/desktop-titlebar";
 import { SectionTopbar } from "@/components/section-topbar";
-import { createRoom, createRoomSession, deleteRoom, getManagerSessionLocation, getRoom, listRooms, setActiveRoomSession, switchRoomWorkspace } from "@/lib/api";
+import { createRoom, createRoomSession, deleteRoom, RoomDeleteConflictError, getManagerSessionLocation, getRoom, listRooms, setActiveRoomSession, switchRoomWorkspace } from "@/lib/api";
 import { invalidChatSessionReplacement, selectChatRoomFromRoute } from "@/lib/chat-route-selection";
 import { preferCurrentRoomSummary, reconcileRoomList, sortRoomsByActivity } from "@/lib/room-order";
 import { LatestSerialQueue } from "@/lib/latest-serial-queue";
@@ -304,7 +304,35 @@ export default function Home() {
 		} finally { chatCreationPending.current = false; }
 	}, [upsertRoom]);
 
+	const createChatForGroupRoom = useCallback(async (roomId: string) => {
+		if (chatCreationPending.current) return;
+		chatCreationPending.current = true;
+		try {
+			const room = roomsRef.current.find((item) => item.id === roomId) ?? await getRoom(roomId);
+			const created = await createRoomSession(room.id, undefined, { workspaceId: room.workspace?.id ?? null, cwdSnapshot: room.cwdSnapshot });
+			const updated = await getRoom(room.id);
+			const nextSessionId = created.roomSessionId ?? updated.activeRoomSessionId ?? updated.activeSession;
+			roomListRequest.current += 1;
+			setRooms((prev) => sortRoomsByActivity(prev.some((item) => item.id === updated.id)
+				? prev.map((item) => (item.id === updated.id ? preferCurrentRoomSummary(item, updated) : item))
+				: [updated, ...prev]));
+			if (nextSessionId) {
+				selectSession({ roomId: updated.id, sessionId: nextSessionId, roomType: "group" });
+			} else {
+				selectRoom(updated.id);
+			}
+			void navigation.refresh();
+			toast.success(created.reused ? "已打开现有空白会话" : "聊天已创建");
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : String(error));
+		} finally { chatCreationPending.current = false; }
+	}, [navigation, selectRoom, selectSession]);
+
 	const handleNew = useCallback((target?: NewChatTarget) => {
+		if (target?.roomId) {
+			void createChatForGroupRoom(target.roomId);
+			return;
+		}
 		if (target?.agentId) {
 			void createChatForAgent(target.agentId);
 			return;
@@ -312,7 +340,7 @@ export default function Home() {
 		const selected = roomsRef.current.find(room => room.id === selectedIdRef.current);
 		setCreateTarget({ agentId: selected?.type === "solo" ? "manager" : selected?.type === "direct" ? selected.members[0]?.name : undefined, workspaceId: selected?.workspace?.id ?? null, ...target });
 		setCreateOpen(true);
-	}, [createChatForAgent]);
+	}, [createChatForAgent, createChatForGroupRoom]);
 
 	// Open a window from inside the chat (e.g. solo DelegateCard "已同步到单聊"
 	// link). The window may be brand-new (auto-created by solo routing), so the
@@ -361,10 +389,13 @@ export default function Home() {
 	}, []);
 
 	const handleDelete = useCallback(
-		async (id: string) => {
+		async (id: string, options?: { abortActive?: boolean }) => {
 			try {
-				await deleteRoom(id);
+				await deleteRoom(id, undefined, options);
 			} catch (err) {
+				if (err instanceof RoomDeleteConflictError && (err.code === "room_turn_active" || err.code === "room_turn_unknown")) {
+					throw err;
+				}
 				toast.error(err instanceof Error ? err.message : String(err));
 				return false;
 			}

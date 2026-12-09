@@ -1,15 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LoaderIcon } from "lucide-react";
+import { CheckIcon, LoaderIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { createRoom, createRoomSession, getRoom, switchRoomWorkspace, listAgents, listWorkspaces, RoomCreationOperationConflictError, RoomSelectionStaleError, WorkerDisabledError } from "@/lib/api";
+import { createRoom, createRoomSession, createWorkspace, getRoom, pickWorkspaceDirectory, switchRoomWorkspace, listAgents, listWorkspaces, RoomCreationOperationConflictError, RoomSelectionStaleError, WorkerDisabledError } from "@/lib/api";
 import { clearGroupCreationOperation, groupCreationFingerprint, reserveGroupCreationOperation } from "@/lib/group-creation-operation";
 import { agentDisplayName, type AgentConfig, type RoomSummary, type WorkspaceRecord } from "@/lib/types";
 import { ManagerAvatar, WorkerAvatar } from "./worker-avatar";
 
+const CREATE_WORKSPACE_OPTION = "__create_workspace__";
 const DESIGN_ORDER = ["pi-a", "pi-b", "puddingclaw", "claude-code", "codex"];
 const DESIGN_DESCRIPTIONS: Record<string, string> = {
 	"pi-a": "本地研发与文件处理",
@@ -38,10 +39,11 @@ export function CreateWindowDialog({
 	initialAgentId?: string;
 	newSessionOnExisting?: boolean;
 }) {
-	const [conversationType, setConversationType] = useState<"direct" | "group">("direct");
 	const [agents, setAgents] = useState<AgentConfig[]>([]);
 	const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
 	const [workspaceId, setWorkspaceId] = useState("");
+	const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+	const workspacePickingRef = useRef(false);
 	const [checked, setChecked] = useState<Set<string>>(new Set());
 	const [saving, setSaving] = useState(false);
 	const savingRef = useRef(false);
@@ -52,6 +54,7 @@ export function CreateWindowDialog({
 		setAgents([]);
 		setWorkspaces([]);
 		setWorkspaceId("");
+		setCreatingWorkspace(false);
 		setChecked(new Set());
 		setLoading(true);
 		setLoadError(null);
@@ -72,7 +75,6 @@ export function CreateWindowDialog({
 				setAgents(items.filter((agent) => agent.enabled !== false && (!agent.pinned || newSessionOnExisting)));
 				setWorkspaces(availableWorkspaces);
 				setWorkspaceId(initialWorkspaceId ?? "");
-				setConversationType("direct");
 				setChecked(new Set(initialAgentId && items.some(agent => agent.name === initialAgentId && agent.enabled !== false) ? [initialAgentId] : []));
 			})
 			.catch((error: unknown) => {
@@ -86,37 +88,59 @@ export function CreateWindowDialog({
 		};
 	}, [open, initialWorkspaceId, initialAgentId, newSessionOnExisting, loadAttempt]);
 
-	const sortedAgents = useMemo(() => agents.filter(agent => conversationType === "direct" || !agent.pinned).sort((left, right) => {
-		if (left.name === "manager") return -1;
-		if (right.name === "manager") return 1;
+	const managerAgent = agents.find((agent) => agent.name === "manager");
+	const sortedAgents = useMemo(() => agents.filter((agent) => agent.name !== "manager").sort((left, right) => {
 		const leftIndex = DESIGN_ORDER.indexOf(left.name);
 		const rightIndex = DESIGN_ORDER.indexOf(right.name);
 		if (leftIndex === -1 && rightIndex === -1) return left.name.localeCompare(right.name);
 		if (leftIndex === -1) return 1;
 		if (rightIndex === -1) return -1;
 		return leftIndex - rightIndex;
-	}), [agents, conversationType]);
+	}), [agents]);
+	const group = checked.size > 1;
 	const selectedWorkspace = workspaces.find((workspace) => workspace.id === workspaceId);
 	const workspaceUnavailable = Boolean(workspaceId && !selectedWorkspace?.available);
 
+	const handleWorkspaceSelection = useCallback(async (value: string) => {
+		if (value !== CREATE_WORKSPACE_OPTION) {
+			setWorkspaceId(value);
+			return;
+		}
+		if (workspacePickingRef.current) return;
+		workspacePickingRef.current = true;
+		setCreatingWorkspace(true);
+		try {
+			const initialPath = selectedWorkspace?.rootPath ?? workspaces.find((workspace) => workspace.available)?.rootPath ?? "";
+			const selectedPath = await pickWorkspaceDirectory(initialPath);
+			if (!selectedPath) return;
+			const workspace = await createWorkspace({ path: selectedPath });
+			setWorkspaces((current) => [workspace, ...current.filter((item) => item.id !== workspace.id)]);
+			setWorkspaceId(workspace.id);
+			toast.success(`已添加工作空间「${workspace.name}」`);
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : String(error));
+		} finally {
+			workspacePickingRef.current = false;
+			setCreatingWorkspace(false);
+		}
+	}, [selectedWorkspace, workspaces]);
+
 	const toggle = useCallback((name: string) => {
 		setChecked((current) => {
+			if (name === "manager") return current.has(name) ? new Set() : new Set([name]);
 			const next = new Set(current);
+			next.delete("manager");
 			if (next.has(name)) next.delete(name);
-			else {
-				if (conversationType === "direct") next.clear();
-				next.add(name);
-			}
+			else next.add(name);
 			return next;
 		});
-	}, [conversationType]);
+	}, []);
 
 	const handleCreate = useCallback(async () => {
-		if (checked.size < (conversationType === "group" ? 2 : 1) || workspaceUnavailable || loading || loadError || savingRef.current) return;
+		if (checked.size < 1 || workspaceUnavailable || loading || loadError || savingRef.current || workspacePickingRef.current) return;
 		savingRef.current = true;
 		setSaving(true);
 		const members = [...checked];
-		const group = conversationType === "group";
 		const fingerprint = group ? groupCreationFingerprint(members, workspaceId) : "";
 		let storage: Storage | null = null;
 		try { storage = window.sessionStorage; } catch { /* Same-tab memory fallback. */ }
@@ -140,7 +164,7 @@ export function CreateWindowDialog({
 				return;
 			}
 			const created = await createRoom({
-				type: conversationType,
+				type: group ? "group" : "direct",
 				members,
 				...(workspaceId ? { workspaceId } : {}),
 			}, operationId);
@@ -175,14 +199,14 @@ export function CreateWindowDialog({
 			savingRef.current = false;
 			setSaving(false);
 		}
-	}, [conversationType, checked, closeDialog, loadError, loading, onCreated, workspaceId, workspaceUnavailable, newSessionOnExisting]);
+	}, [group, checked, closeDialog, loadError, loading, onCreated, workspaceId, workspaceUnavailable, newSessionOnExisting]);
 
 	return (
 		<Dialog
 			open={open}
 			onOpenChange={(next) => {
 				if (next) onOpenChange(true);
-				else if (!savingRef.current) closeDialog();
+				else if (!savingRef.current && !workspacePickingRef.current) closeDialog();
 			}}
 		>
 			<DialogContent
@@ -195,11 +219,7 @@ export function CreateWindowDialog({
 			>
 				<DialogHeader className="home-create-head">
 					<DialogTitle>{newSessionOnExisting ? "新建聊天" : "发起对话"}</DialogTitle>
-					<p>{conversationType === "group" ? "由 Manager 负责对话，选择可委派 Worker 范围，至少两位。" : newSessionOnExisting ? "选择 Agent 与项目，开始一个新聊天。" : "选择一位 Worker 发起单聊。"}</p>
-					<div className="flex gap-2" role="group" aria-label="对话负责人">
-						<Button type="button" variant={conversationType === "direct" ? "default" : "outline"} onClick={() => { setConversationType("direct"); setChecked(new Set()); }}>{newSessionOnExisting ? "Agent 单聊" : "Worker 单聊"}</Button>
-						<Button type="button" variant={conversationType === "group" ? "default" : "outline"} onClick={() => { setConversationType("group"); setChecked(new Set()); }}>Manager 群聊</Button>
-					</div>
+					<p>{newSessionOnExisting ? "选择 Agent 与项目，开始一个新聊天。" : "选择 Manager 或 Worker，可多选 Worker 创建群聊。"}</p>
 				</DialogHeader>
 
 				{loading ? (
@@ -218,42 +238,60 @@ export function CreateWindowDialog({
 					<>
 						<label className="home-create-workspace">
 							<span>工作空间</span>
-							<select value={workspaceId} disabled={saving} onChange={(event) => setWorkspaceId(event.target.value)}>
+							<select value={workspaceId} disabled={saving || creatingWorkspace} onChange={(event) => void handleWorkspaceSelection(event.target.value)}>
 								<option value="">默认工作目录</option>
 								{workspaceId && !selectedWorkspace ? <option value={workspaceId} disabled>原工作空间已移除，请重新选择</option> : null}
 								{workspaces.map((workspace) => <option key={workspace.id} value={workspace.id} disabled={!workspace.available}>{workspace.name}{workspace.available ? "" : "（目录不可用）"}</option>)}
+								<option value={CREATE_WORKSPACE_OPTION}>{creatingWorkspace ? "正在选择目录…" : "新建目录…"}</option>
 							</select>
 							<small>{newSessionOnExisting ? "聊天保存在所选项目下；Agent 视图和项目视图展示同一份聊天。" : "单聊按 Worker 与工作空间复用；群聊在所选工作空间中创建，Worker 选择只限制委派范围。"}</small>
 							{workspaceUnavailable ? <small role="alert">此工作空间目录不可用，请重新选择。</small> : null}
 						</label>
+						{managerAgent ? (
+							<button
+								type="button"
+								disabled={saving || creatingWorkspace}
+								aria-pressed={checked.has(managerAgent.name)}
+								onClick={() => toggle(managerAgent.name)}
+								className={`home-worker-choice home-manager-choice ${checked.has(managerAgent.name) ? "is-selected" : ""}`}
+							>
+								<ManagerAvatar size={44} />
+								<span className="home-worker-choice-copy">
+									<strong>{agentDisplayName(managerAgent)}</strong>
+									<span>{DESIGN_DESCRIPTIONS[managerAgent.name] ?? managerAgent.description}</span>
+								</span>
+								<span className="home-worker-check" aria-hidden="true"><CheckIcon /></span>
+							</button>
+						) : null}
 						<div className="home-worker-picker">
 							{sortedAgents.map((agent) => {
-							const selected = checked.has(agent.name);
-							return (
-								<button
-									key={agent.name}
-									type="button"
-									disabled={saving}
-									aria-pressed={selected}
-									onClick={() => toggle(agent.name)}
-									className={`home-worker-choice ${selected ? "is-selected" : ""}`}
-								>
-									{agent.name === "manager" ? <ManagerAvatar size={32} /> : <WorkerAvatar name={agent.name} size={32} />}
-									<span className="home-worker-choice-copy">
-										<strong>{agentDisplayName(agent)}</strong>
-										<span>{DESIGN_DESCRIPTIONS[agent.name] ?? agent.description}</span>
-									</span>
-								</button>
-							);
+								const selected = checked.has(agent.name);
+								return (
+									<button
+										key={agent.name}
+										type="button"
+										disabled={saving || creatingWorkspace}
+										aria-pressed={selected}
+										onClick={() => toggle(agent.name)}
+										className={`home-worker-choice ${selected ? "is-selected" : ""}`}
+									>
+										<WorkerAvatar name={agent.name} size={32} />
+										<span className="home-worker-choice-copy">
+											<strong>{agentDisplayName(agent)}</strong>
+											<span>{DESIGN_DESCRIPTIONS[agent.name] ?? agent.description}</span>
+										</span>
+										<span className="home-worker-check" aria-hidden="true"><CheckIcon /></span>
+									</button>
+								);
 							})}
 						</div>
 					</>
 				)}
 
 				<DialogFooter className="home-create-footer">
-					<Button type="button" variant="secondary" disabled={saving} onClick={closeDialog}>取消</Button>
-					<Button type="button" disabled={loading || Boolean(loadError) || checked.size < (conversationType === "group" ? 2 : 1) || workspaceUnavailable || saving} onClick={handleCreate}>
-						{saving ? "发起中…" : newSessionOnExisting && conversationType === "direct" ? "创建聊天" : createLabel(conversationType === "group")}
+					<Button type="button" variant="secondary" disabled={saving || creatingWorkspace} onClick={closeDialog}>取消</Button>
+					<Button type="button" disabled={loading || Boolean(loadError) || checked.size < 1 || workspaceUnavailable || saving || creatingWorkspace} onClick={handleCreate}>
+						{saving ? "发起中…" : newSessionOnExisting && !group ? "创建聊天" : createLabel(group)}
 					</Button>
 				</DialogFooter>
 			</DialogContent>

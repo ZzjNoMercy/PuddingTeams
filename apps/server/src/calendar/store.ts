@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { CalendarEvent } from "../knowledge/contracts.js";
 
 export type CalendarInput = {
@@ -9,9 +10,7 @@ export type CalendarInput = {
 	participants?: NonNullable<CalendarEvent["participants"]>;
 	interaction?: CalendarEvent["interaction"];
 } & ({ allDay: true; startDate: string; endDateExclusive: string } | { allDay: false; start: string; end: string });
-export class CalendarError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found" | "revision_conflict" | "operation_conflict", message: string) { super(message); }
-}
+export class CalendarError extends DomainError<"invalid_input" | "not_found" | "revision_conflict" | "operation_conflict"> {}
 export function validDate(value: unknown): value is string {
 	return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && value >= "1900-01-01" && value <= "9999-12-31" &&
 		Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;

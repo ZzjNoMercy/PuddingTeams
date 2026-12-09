@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,8 +14,20 @@ import {
 } from "./extensions.js";
 import { DriverRegistry, type DriverFactory } from "./driver-registry.js";
 import { createDeclarativeDriverFactory } from "./declarative-driver.js";
-import { PUDDINGTEAMS_HOST_VERSION } from "./host-version.js";
 import type { AgentDriver } from "./types.js";
+
+// 打包产物（esbuild 单文件 bundle）由 --define 注入；dev/tsx 回退读取 package.json。
+declare const PUDDINGTEAMS_HOST_VERSION_DEFINE: string | undefined;
+const PUDDINGTEAMS_HOST_VERSION = (() => {
+	if (typeof PUDDINGTEAMS_HOST_VERSION_DEFINE === "string" && PUDDINGTEAMS_HOST_VERSION_DEFINE.trim()) {
+		return PUDDINGTEAMS_HOST_VERSION_DEFINE.trim();
+	}
+	const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf-8")) as { version?: unknown };
+	if (typeof pkg.version !== "string" || !pkg.version.trim()) {
+		throw new Error("@puddingteams/server package.json 缺少合法 version");
+	}
+	return pkg.version;
+})();
 
 /**
  * Phase 5：Extension 持久化目录与安装（方案 §9.3/§10，决策 16；
@@ -166,10 +179,6 @@ export class ExtensionRegistry {
 	private readonly moduleActivationCounts = new Map<string, number>();
 	/** 最近一次成功激活的运行时对象；更新失败时不依赖已被覆盖的源目录即可恢复。 */
 	private readonly activeHooks = new Map<string, BuiltinExtensionHooks | null>();
-	/** Digest captured around the module import that produced the active hooks. */
-	private readonly activePackageDigests = new Map<string, string>();
-	/** In-process third-party code can retain effects after unregistering. */
-	private untrustedCodeLoaded = false;
 	/** user 包的落地根目录：`<extensionsDir>/packages/<id>/<version>/`。 */
 	private readonly packagesDir: string;
 
@@ -346,24 +355,6 @@ export class ExtensionRegistry {
 
 	manifestOf(id: string): PuddingTeamsExtensionManifest | undefined {
 		return this.builtins.get(id)?.manifest ?? this.installed.get(id)?.manifest;
-	}
-
-	/** Compile admission must attest the actual active factory and its instance,
-	 * rather than trusting a Job-supplied package hash or Driver's self-reported id. */
-	async attestBundledDriver(id: string, driver: AgentDriver): Promise<string | undefined> {
-		const record = this.installed.get(id);
-		const hooks = this.activeHooks.get(id);
-		const digest = this.activePackageDigests.get(id);
-		if (this.untrustedCodeLoaded || !record || record.origin !== "bundled" || !record.digest || !digest || digest !== record.digest ||
-			record.manifest.kind !== "connector" || !record.manifest.entry?.endsWith(".mjs") || !hooks?.driverFactory || this.loadErrors.has(id) ||
-			!this.drivers.isCurrentFactoryInstance(record.manifest.connector.id, id, hooks.driverFactory, driver)) return undefined;
-		if (await computePackageDigest(record.sourcePath) !== digest) return undefined;
-		// Recheck after the asynchronous file walk: an update can replace the
-		// active factory while the digest is being calculated.
-		if (this.untrustedCodeLoaded || this.installed.get(id) !== record || this.activeHooks.get(id) !== hooks ||
-			this.activePackageDigests.get(id) !== digest || this.loadErrors.has(id) ||
-			!this.drivers.isCurrentFactoryInstance(record.manifest.connector.id, id, hooks.driverFactory, driver)) return undefined;
-		return digest.slice("sha256:".length);
 	}
 
 	/** 动态 probe / Session 资源装配读取已激活的 Capability 模块。 */
@@ -759,7 +750,6 @@ export class ExtensionRegistry {
 		}
 		const entryPath = path.join(record.sourcePath, manifest.entry);
 		const moduleUrl = new URL(pathToFileURL(entryPath).href);
-		if (record.origin !== "bundled") this.untrustedCodeLoaded = true;
 		const activationCount = this.moduleActivationCounts.get(manifest.id) ?? 0;
 		if (activationCount > 0) moduleUrl.searchParams.set("puddingteams", `${record.updatedAt}-${activationCount}`);
 		const mod = (await import(moduleUrl.href)) as LoadedModule;
@@ -791,8 +781,6 @@ export class ExtensionRegistry {
 		const { manifest } = record;
 		if (hooks) this.activateHooks(manifest, hooks);
 		this.activeHooks.set(manifest.id, hooks);
-		if (record.origin === "bundled" && record.digest) this.activePackageDigests.set(manifest.id, record.digest);
-		else this.activePackageDigests.delete(manifest.id);
 		this.loadErrors.delete(manifest.id);
 	}
 
@@ -894,7 +882,6 @@ export class ExtensionRegistry {
 		if (this.contributionOwners.get(key) !== manifest.id) return;
 		if (manifest.kind === "capability") this.catalog.unregister(manifest.id);
 		else this.drivers.unregister(manifest.connector.id);
-		this.activePackageDigests.delete(manifest.id);
 		this.contributionOwners.delete(key);
 	}
 }

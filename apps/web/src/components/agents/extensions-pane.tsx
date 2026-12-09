@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
 	ApiConflictError,
@@ -377,24 +378,17 @@ function EntryCard({
 			</Dialog>
 
 			{/* 卸载确认 */}
-			<Dialog open={confirmUninstall} onOpenChange={(open) => { if (!open && busyRef.current) return; setConfirmUninstall(open); }}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>卸载「{manifest.id}」</DialogTitle>
-						<DialogDescription>
-							卸载后模块注册与安装记录被移除；引用它的历史 Agent 绑定保留，调用时将提示不可用（不静默回退）。
-						</DialogDescription>
-					</DialogHeader>
-					<DialogFooter>
-						<Button type="button" variant="ghost" disabled={busy} onClick={() => setConfirmUninstall(false)}>
-							取消
-						</Button>
-						<Button type="button" variant="destructive" disabled={busy || catalogUnconfirmed} onClick={() => void handleUninstall()}>
-							卸载
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<ConfirmDialog
+				open={confirmUninstall}
+				onOpenChange={(open) => { if (!open && busyRef.current) return; setConfirmUninstall(open); }}
+				title={`卸载「${manifest.id}」`}
+				description="卸载后模块注册与安装记录被移除；引用它的历史 Agent 绑定保留，调用时将提示不可用（不静默回退）。"
+				confirmLabel="卸载"
+				confirmVariant="destructive"
+				disabled={busy}
+				confirmDisabled={catalogUnconfirmed}
+				onConfirm={() => void handleUninstall()}
+			/>
 
 			{/* 卸载 409：引用它的 agents / 进行中 runs */}
 			<Dialog open={conflict !== null} onOpenChange={(open) => !open && setConflict(null)}>
@@ -1260,20 +1254,15 @@ export function ExtensionsPane() {
 				</DialogContent>
 			</Dialog>
 
-			<Dialog open={developerWarningOpen} onOpenChange={setDeveloperWarningOpen}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>开启开发者模式？</DialogTitle>
-						<DialogDescription>
-							本地插件代码尚未运行在隔离的插件宿主中。开启后，插件可以读取文件、环境变量和凭证，也可能启动进程或访问网络。只加载你信任并已审查的代码。
-						</DialogDescription>
-					</DialogHeader>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setDeveloperWarningOpen(false)}>取消</Button>
-						<Button type="button" variant="destructive" onClick={() => void applyDeveloperMode(true)}>我了解风险，开启</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<ConfirmDialog
+				open={developerWarningOpen}
+				onOpenChange={setDeveloperWarningOpen}
+				title="开启开发者模式？"
+				description="本地插件代码尚未运行在隔离的插件宿主中。开启后，插件可以读取文件、环境变量和凭证，也可能启动进程或访问网络。只加载你信任并已审查的代码。"
+				confirmLabel="我了解风险，开启"
+				confirmVariant="destructive"
+				onConfirm={() => void applyDeveloperMode(true)}
+			/>
 		</div>
 	);
 }

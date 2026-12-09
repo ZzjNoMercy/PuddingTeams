@@ -1,31 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import path from 'node:path';
-import { promisify } from 'node:util';
 import { registerPiWorkerFixture } from './installed-worker-fixture.mjs';
+import { createInstalledHarness } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-manager-resources-revision.mjs /absolute/path/to/puddingteams');
-
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-manager-resources-');
-const env = { ...process.env, HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const reserve = createServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-  const response = await fetch(base + route, {
-    method,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
-  });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
+const { cli, home, base, request, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-manager-resources-',
+  usage: 'node scripts/verify-installed-manager-resources-revision.mjs /absolute/path/to/puddingteams',
+});
 const readAgent = async (name) => {
   const list = await request('GET', '/api/agents');
   assert.equal(list.status, 200, JSON.stringify(list.body));
@@ -34,10 +14,8 @@ const readAgent = async (name) => {
   return agent;
 };
 
-let started = false;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await start();
   await registerPiWorkerFixture(base);
   const manager = await readAgent('manager');
   const savedManager = await request('PATCH', '/api/agents/manager/manager', { expectedRevision: manager.extensionRevision, description: 'new manager' });
@@ -64,5 +42,5 @@ try {
   }
   console.log(JSON.stringify({ home, cli, managerPatch: { initialRevision: manager.extensionRevision, savedRevision: savedManager.body.revision, staleStatus: staleManager.status, missingRevisionStatus: missingManager.status }, piResources: results }, null, 2));
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20000 }).catch(() => {});
+  await stop();
 }

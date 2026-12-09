@@ -1,8 +1,8 @@
-import { search, fetchPage, testProvider, PROVIDERS } from './service.mjs';
+import { search, fetchPage, PROVIDERS } from './service.mjs';
 const str={type:'string'};
 const enumOf=(values)=>({type:'string',enum:values});
 const arrayOf=(max)=>({type:'array',items:str,maxItems:max});
-export const SEARCH_SCHEMA={type:'object',required:['query'],additionalProperties:false,properties:{query:{...str,description:'检索问题或关键词',maxLength:4000},scope:enumOf(['auto','domestic','global']),source:enumOf(['auto','web','x','both']),provider:enumOf(['auto',...PROVIDERS]),max_results:{type:'integer',minimum:1,maximum:10},cross_check:{type:'boolean'},include_domains:arrayOf(5),exclude_domains:arrayOf(5),time_range:enumOf(['day','week','month','year']),allowed_x_handles:arrayOf(10),excluded_x_handles:arrayOf(10),from_date:str,to_date:str,enable_image_understanding:{type:'boolean'},enable_image_search:{type:'boolean'},enable_video_understanding:{type:'boolean'}}};
+const SEARCH_SCHEMA={type:'object',required:['query'],additionalProperties:false,properties:{query:{...str,description:'检索问题或关键词',maxLength:4000},scope:enumOf(['auto','domestic','global']),source:enumOf(['auto','web','x','both']),provider:enumOf(['auto',...PROVIDERS]),max_results:{type:'integer',minimum:1,maximum:10},cross_check:{type:'boolean'},include_domains:arrayOf(5),exclude_domains:arrayOf(5),time_range:enumOf(['day','week','month','year']),allowed_x_handles:arrayOf(10),excluded_x_handles:arrayOf(10),from_date:str,to_date:str,enable_image_understanding:{type:'boolean'},enable_image_search:{type:'boolean'},enable_video_understanding:{type:'boolean'}}};
 const result=(value)=>({content:[{type:'text',text:JSON.stringify(value)}],details:value});
 export function createTools({stateFor,transport}) {
   return [
@@ -12,4 +12,3 @@ export function createTools({stateFor,transport}) {
       async execute(_id,params,signal){return result(await fetchPage(params,await stateFor(),signal,transport));}},
   ];
 }
-export { testProvider };

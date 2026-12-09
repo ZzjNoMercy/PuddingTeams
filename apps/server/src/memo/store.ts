@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { SqliteStore } from "../platform/sqlite-store.js";
 import {
 	MEMO_PAGE_LIMIT,
 	MEMO_PROMOTE_LIMIT,
@@ -61,15 +61,12 @@ function decodeCursor(value: string | undefined): { createdAt: string; id: strin
 
 /** 速记自有 sqlite：所有写操作走 BEGIN IMMEDIATE，owner 隔离在 SQL 条件里。 */
 export class MemoStore {
-	constructor(readonly directory: string) {}
+	private readonly sqlite: SqliteStore;
 
-	private db<T>(fn: (db: DatabaseSync) => T): T {
-		mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-		const db = new DatabaseSync(path.join(this.directory, "memo.sqlite"));
-		try {
-			db.exec(`PRAGMA busy_timeout=5000;
-PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS memos(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, deleted INTEGER NOT NULL, created_at TEXT NOT NULL, record_json TEXT NOT NULL);
+	constructor(readonly directory: string) {
+		this.sqlite = new SqliteStore(path.join(directory, "memo.sqlite"), {
+			wal: true,
+			schema: `CREATE TABLE IF NOT EXISTS memos(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, deleted INTEGER NOT NULL, created_at TEXT NOT NULL, record_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS memos_timeline ON memos(owner_id, deleted, created_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS operations(owner_id TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, request_hash TEXT NOT NULL, result_json TEXT, PRIMARY KEY(owner_id, id));
 CREATE TABLE IF NOT EXISTS memo_promotions(owner_id TEXT NOT NULL, operation_id TEXT NOT NULL, request_hash TEXT NOT NULL, binding_id TEXT NOT NULL,
@@ -78,19 +75,12 @@ CREATE TABLE IF NOT EXISTS memo_promotion_items(owner_id TEXT NOT NULL, operatio
   memo_revision INTEGER NOT NULL, text_snapshot TEXT NOT NULL, tags_json TEXT NOT NULL, source_id TEXT,
   PRIMARY KEY(owner_id, operation_id, position), UNIQUE(owner_id, operation_id, memo_id));
 CREATE INDEX IF NOT EXISTS memo_promotions_phase ON memo_promotions(owner_id, phase);
-CREATE INDEX IF NOT EXISTS memo_promotion_items_memo ON memo_promotion_items(owner_id, memo_id, operation_id);`);
-			db.exec("BEGIN IMMEDIATE");
-			try {
-				const result = fn(db);
-				db.exec("COMMIT");
-				return result;
-			} catch (error) {
-				db.exec("ROLLBACK");
-				throw error;
-			}
-		} finally {
-			db.close();
-		}
+CREATE INDEX IF NOT EXISTS memo_promotion_items_memo ON memo_promotion_items(owner_id, memo_id, operation_id);`,
+		});
+	}
+
+	private db<T>(fn: (db: DatabaseSync) => T): T {
+		return this.sqlite.txSync(fn);
 	}
 
 	private read(db: DatabaseSync, owner: string, id: string, includeDeleted = false): Memo {

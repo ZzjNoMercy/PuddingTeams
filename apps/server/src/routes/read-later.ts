@@ -1,4 +1,5 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { sendDomainError } from "../platform/domain-error.js";
 import { localViewerIdentity } from "./identity.js";
 import {
   ReadLaterError,
@@ -28,30 +29,8 @@ export function registerReadLaterRoutes(
   },
 ) {
   const owner = () => localViewerIdentity().user.id;
-  const error = (
-    e: unknown,
-    reply: {
-      code: (n: number) => {
-        send: (value: unknown) => unknown;
-      };
-    },
-  ) =>
-    reply
-      .code(
-        e instanceof ReadLaterError
-          ? e.code === "not_found"
-            ? 404
-            : e.code === "conflict"
-              ? 409
-              : e.code === "invalid_input"
-                ? 400
-                : 422
-          : 400,
-      )
-      .send({
-        error: e instanceof Error ? e.message : "稍后读请求失败",
-        code: e instanceof ReadLaterError ? e.code : undefined,
-      });
+  const error = (e: unknown, reply: FastifyReply) =>
+    sendDomainError(reply, e instanceof ReadLaterError ? e : new Error(e instanceof Error ? e.message : "稍后读请求失败"), { fallbackStatus: 400 });
   app.get<{ Querystring: { filter?: string; page?: string; limit?: string } }>("/api/read-later/jobs", async (req, reply) => {
     try {
       const result = deps.store.listJobs(owner(), {

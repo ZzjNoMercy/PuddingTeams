@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { RoomEventStore } from "./room-event-store.js";
 import { ParticipantTurnStore } from "./participant-turn-store.js";
-import { InMemoryParticipantBindingRegistry } from "./participant-binding-registry.js";
+import { InMemoryParticipantBindingRegistry } from "./in-memory-binding-registry.test-helper.js";
 import { RoomTurnService } from "./room-turn-service.js";
 import { RoomOperationStore } from "./room-operation-store.js";
 import {
@@ -23,6 +23,8 @@ const ROOM_ID = "room-id-1";
 
 class RecordingRunner implements RoomParticipantRunner {
 	readonly calls: RoomParticipantRunnerInput[] = [];
+	supportsFollowUp?: RoomParticipantRunner["supportsFollowUp"];
+	followUp?: RoomParticipantRunner["followUp"];
 	constructor(private result: RoomParticipantRunnerResult = { status: "completed", finalContent: "最终结论" }) {}
 	async run(input: RoomParticipantRunnerInput): Promise<RoomParticipantRunnerResult> {
 		this.calls.push(input);
@@ -98,10 +100,12 @@ test("RoomMessageRouter: 无 mentions 路由 Manager，并能读到之前的 Wor
 	assert.match(runner.calls.at(-1)!.prompt, /WorkerA 的结论/, "Manager 应看到 Worker 的公共 final");
 });
 
-test("RoomMessageRouter: 同一房间串行，活动回合时拒绝新 normal 消息", async () => {
+test("RoomMessageRouter: 同一 Participant 串行，支持 followUp 的活动回合拒绝新 normal 消息", async () => {
 	const { runner, router } = await makeRouter({ bindings: "all" });
 	let release!: (result: RoomParticipantRunnerResult) => void;
 	const pending = new Promise<RoomParticipantRunnerResult>((resolve) => { release = resolve; });
+	runner.supportsFollowUp = async () => true;
+	runner.followUp = async () => "durable";
 	runner.run = async (input) => {
 		runner.calls.push(input);
 		await input.markInputDurable();
@@ -109,7 +113,7 @@ test("RoomMessageRouter: 同一房间串行，活动回合时拒绝新 normal �
 	};
 	const first = await router.send({ roomSessionId: ROOM, content: "第一条", mentions: ["worker-a"], operationId: "op-message-1" });
 	await assert.rejects(
-		() => router.send({ roomSessionId: ROOM, content: "第二条", mentions: [], operationId: "op-message-2" }),
+		() => router.send({ roomSessionId: ROOM, content: "第二条", mentions: ["worker-a"], operationId: "op-message-2" }),
 		(error: unknown) => error instanceof RoomMessageError && error.code === "room_turn_active",
 	);
 	release({ status: "completed", finalContent: "完成" });
@@ -191,7 +195,7 @@ test("RoomMessageRouter: runner 未确认输入就失败→不返回 accepted，
 	assert.equal(turn.status, "unknown");
 	assert.equal((await events.read(ROOM)).length, 1, "不确定结果不能投影成终态");
 	await assert.rejects(
-		() => router.send({ roomSessionId: ROOM, content: "新消息", mentions: [], operationId: "op-message-2" }),
+		() => router.send({ roomSessionId: ROOM, content: "新消息", mentions: ["worker-a"], operationId: "op-message-2" }),
 		(error: unknown) => error instanceof RoomMessageError && error.code === "room_turn_active",
 	);
 	await router.closeUnknown(ROOM, turn.id, "用户确认远端无活动 Run");
@@ -449,70 +453,108 @@ test("RoomMessageRouter: 附件也写入知识来源并共享 room origin", asyn
 	assert.equal(origins[0]?.sourceRoomEventId, event?.id);
 });
 
-test("RoomMessageRouter: 多 @ 为一个用户事件顺序创建多个 ParticipantTurn", async () => {
+test("RoomMessageRouter: 多 @ 并行扇出共享同一 cutoff 且各自落定带 replyToEventId 与 turnMeta", async () => {
 	const { events, turns, bindings, router } = await makeRouter({ bindings: "all" });
 	await bindings.ensure({ roomId: ROOM_ID, roomSessionId: ROOM, agentId: "worker-b", role: "worker", agentSessionId: "agent-worker-b", cwdSnapshot: "/workspace" });
+	let inFlight = 0;
+	let maxConcurrent = 0;
+	const seenCutoffs: string[] = [];
 	const runner: RoomParticipantRunner = {
 		run: async (input) => {
+			inFlight += 1;
+			maxConcurrent = Math.max(maxConcurrent, inFlight);
+			seenCutoffs.push(input.turn.contextThroughRoomEventId);
 			await input.markInputDurable(`entry-${input.binding.agentId}`);
-			return { status: "completed", finalContent: `${input.binding.agentId} 的结论` };
+			await new Promise((resolve) => setTimeout(resolve, input.binding.agentId === "worker-a" ? 60 : 20));
+			inFlight -= 1;
+			return {
+				status: "completed",
+				finalContent: `${input.binding.agentId} 的结论`,
+				fromEntryId: `start-${input.binding.agentId}`,
+				toEntryId: `end-${input.binding.agentId}`,
+				toolSummary: { totalCalls: 2, byCategory: { command: 1, read: 1, write: 0, search: 0, other: 0 } },
+			};
 		},
 	};
 	(router as unknown as { deps: { runner: RoomParticipantRunner } }).deps.runner = runner;
 	const accepted = await router.send({ roomSessionId: ROOM, content: "两位都看下", mentions: ["worker-a", "worker-b"], operationId: "op-fanout-1" });
 	assert.ok(accepted.turnId);
-	for (let attempt = 0; attempt < 100; attempt += 1) {
-		const list = await turns.list(ROOM);
-		if (list.length === 2 && list.every((turn) => turn.status === "completed")) break;
-		await new Promise((resolve) => setTimeout(resolve, 20));
-	}
+	assert.equal(accepted.turnIds?.length, 2);
+	for (const tid of accepted.turnIds ?? []) await router.waitForTurn(ROOM, tid);
+	assert.equal(maxConcurrent, 2, "worker-a 与 worker-b 必须真实并行执行");
+	assert.equal(new Set(seenCutoffs).size, 1, "并行成员必须共享同一 cutoff");
 	const list = await turns.list(ROOM);
 	assert.equal(list.length, 2);
 	assert.deepEqual(list.map((turn) => turn.agentSessionId).sort(), ["agent-worker-a", "agent-worker-b"]);
 	const stored = await events.read(ROOM);
+	const userEvent = stored.find((event) => event.actor.kind === "user");
+	assert.ok(userEvent);
 	assert.equal(stored.filter((event) => event.actor.kind === "user").length, 1);
-	assert.deepEqual(stored.find((event) => event.actor.kind === "user")?.mentions, ["worker-a", "worker-b"]);
-	assert.deepEqual(stored.filter((event) => event.actor.kind === "agent").map((event) => event.content).sort(), ["worker-a 的结论", "worker-b 的结论"]);
+	assert.deepEqual(userEvent.mentions, ["worker-a", "worker-b"]);
+	const replies = stored.filter((event) => event.actor.kind === "agent");
+	assert.equal(replies.length, 2);
+	assert.deepEqual(replies.map((event) => event.content).sort(), ["worker-a 的结论", "worker-b 的结论"]);
+	// worker-b 更快完成，按单写者实际落定先后 append
+	assert.equal(replies[0]?.actor.kind === "agent" ? replies[0].actor.agentId : "", "worker-b");
+	assert.equal(replies[1]?.actor.kind === "agent" ? replies[1].actor.agentId : "", "worker-a");
+	for (const reply of replies) {
+		assert.equal(reply.replyToEventId, userEvent.id);
+		assert.equal(reply.turnMeta?.toolSummary?.totalCalls, 2);
+		assert.equal(reply.turnMeta?.processRef?.kind, "agent_session");
+	}
 });
 
-test("RoomMessageRouter: fanout 首个 Turn 取消后不再继续后续目标", async () => {
-	const { turns, bindings, router } = await makeRouter({ bindings: "all" });
+test("RoomMessageRouter: 并行多 @ 失败隔离：A 取消/失败不影响 B 正常落定", async () => {
+	const { events, turns, bindings, router } = await makeRouter({ bindings: "all" });
 	await bindings.ensure({ roomId: ROOM_ID, roomSessionId: ROOM, agentId: "worker-b", role: "worker", agentSessionId: "agent-worker-b", cwdSnapshot: "/workspace" });
-	let runs = 0;
 	const runner: RoomParticipantRunner = {
 		run: async (input) => {
-			runs += 1;
 			await input.markInputDurable();
-			return { status: "cancelled", terminalReason: "用户停止" };
+			if (input.binding.agentId === "worker-a") {
+				return { status: "cancelled", terminalReason: "用户停止" };
+			}
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			return { status: "completed", finalContent: "worker-b 正常交付" };
 		},
 	};
 	(router as unknown as { deps: { runner: RoomParticipantRunner } }).deps.runner = runner;
-	await router.send({ roomSessionId: ROOM, content: "多目标", mentions: ["worker-a", "worker-b"], operationId: "op-fanout-cancel" });
-	await new Promise((resolve) => setTimeout(resolve, 100));
-	assert.equal(runs, 1);
-	assert.equal((await turns.list(ROOM)).length, 1, "首个取消后不应创建第二个 Turn");
+	const accepted = await router.send({ roomSessionId: ROOM, content: "并行隔离", mentions: ["worker-a", "worker-b"], operationId: "op-fanout-cancel" });
+	for (const tid of accepted.turnIds ?? []) await router.waitForTurn(ROOM, tid);
+	const list = await turns.list(ROOM);
+	assert.equal(list.length, 2);
+	const stored = await events.read(ROOM);
+	assert.equal(stored.filter((event) => event.kind === "terminal" && event.actor.kind === "agent" && event.actor.agentId === "worker-a").length, 1);
+	assert.equal(stored.filter((event) => event.kind === "message" && event.actor.kind === "agent" && event.actor.agentId === "worker-b" && event.content === "worker-b 正常交付").length, 1);
 });
 
-test("RoomMessageRouter: fanout 首个失败后剩余目标落显式 skipped 终态", async () => {
-	const { events, turns, bindings, router } = await makeRouter({ bindings: "all" });
-	for (const [agentId, sessionId] of [["worker-b", "agent-worker-b"], ["worker-c", "agent-worker-c"]] as const) {
-		await bindings.ensure({ roomId: ROOM_ID, roomSessionId: ROOM, agentId, role: "worker", agentSessionId: sessionId, cwdSnapshot: "/workspace" });
-	}
+test("RoomMessageRouter: 跨成员允许并发（WorkerA 运行中可独立 @WorkerB），同成员忙碌才拒", async () => {
+	const { bindings, router } = await makeRouter({ bindings: "all" });
+	await bindings.ensure({ roomId: ROOM_ID, roomSessionId: ROOM, agentId: "worker-b", role: "worker", agentSessionId: "agent-worker-b", cwdSnapshot: "/workspace" });
+	let releaseA!: () => void;
+	const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
 	const runner: RoomParticipantRunner = {
-		run: async (input) => { await input.markInputDurable(); return { status: "failed", terminalReason: "provider down" }; },
+		supportsFollowUp: async () => true,
+		followUp: async () => "durable",
+		run: async (input) => {
+			await input.markInputDurable();
+			if (input.binding.agentId === "worker-a") await gateA;
+			return { status: "completed", finalContent: `${input.binding.agentId} done` };
+		},
 	};
 	(router as unknown as { deps: { runner: RoomParticipantRunner } }).deps.runner = runner;
-	await router.send({ roomSessionId: ROOM, content: "三目标", mentions: ["worker-a", "worker-b", "worker-c"], operationId: "op-fanout-fail" });
-	for (let attempt = 0; attempt < 100; attempt += 1) {
-		const terminal = (await events.read(ROOM)).filter((event) => event.kind === "terminal");
-		if (terminal.length >= 3) break;
-		await new Promise((resolve) => setTimeout(resolve, 20));
-	}
-	const terminal = (await events.read(ROOM)).filter((event) => event.kind === "terminal");
-	assert.equal(terminal.length, 3, "失败 Turn 的 terminal + 两个 skipped");
-	assert.match(terminal.map((event) => event.content).join("\n"), /worker-b/);
-	assert.match(terminal.map((event) => event.content).join("\n"), /worker-c/);
-	assert.equal((await turns.list(ROOM)).length, 1, "失败后不应再创建后续 Turn");
+	const first = await router.send({ roomSessionId: ROOM, content: "A 慢任务", mentions: ["worker-a"], operationId: "op-concurrent-a" });
+	// WorkerA 忙碌时再发 normal 给 WorkerA → 409 room_turn_active
+	await assert.rejects(
+		() => router.send({ roomSessionId: ROOM, content: "再发给 A", mentions: ["worker-a"], operationId: "op-concurrent-a2" }),
+		(error: unknown) => error instanceof RoomMessageError && error.code === "room_turn_active",
+	);
+	// 但此时发给 WorkerB 可以并行执行
+	const second = await router.send({ roomSessionId: ROOM, content: "B 独立任务", mentions: ["worker-b"], operationId: "op-concurrent-b" });
+	const turnB = await router.waitForTurn(ROOM, second.turnId);
+	assert.equal(turnB?.status, "completed");
+	releaseA();
+	const turnA = await router.waitForTurn(ROOM, first.turnId);
+	assert.equal(turnA?.status, "completed");
 });
 
 test("RoomMessageRouter: 上下文超预算时不创建知识来源", async () => {
@@ -527,4 +569,45 @@ test("RoomMessageRouter: 上下文超预算时不创建知识来源", async () =
 		(error: unknown) => error instanceof RoomMessageError && error.code === "context_too_large",
 	);
 	assert.equal(created, 0);
+});
+
+test("RoomMessageRouter: 并行 @A @B 后，后落定的 B 不会跳过 A 的终稿且下次 @B 不重复自己终稿（P0 水位防跳）", async () => {
+	const { bindings, router } = await makeRouter({ bindings: "all" });
+	await bindings.ensure({ roomId: ROOM_ID, roomSessionId: ROOM, agentId: "worker-b", role: "worker", agentSessionId: "agent-worker-b", cwdSnapshot: "/workspace" });
+	const promptsByAgent: Record<string, string[]> = { "worker-a": [], "worker-b": [] };
+	const runner: RoomParticipantRunner = {
+		run: async (input) => {
+			promptsByAgent[input.binding.agentId]?.push(input.prompt);
+			await input.markInputDurable();
+			// B 比 A 晚完成，A 先 append seq=2，B 后 append seq=3
+			await new Promise((resolve) => setTimeout(resolve, input.binding.agentId === "worker-b" ? 50 : 10));
+			return { status: "completed", finalContent: `${input.binding.agentId}-独特结论` };
+		},
+	};
+	(router as unknown as { deps: { runner: RoomParticipantRunner } }).deps.runner = runner;
+	const first = await router.send({ roomSessionId: ROOM, content: "两位并行分析", mentions: ["worker-a", "worker-b"], operationId: "op-watermark-1" });
+	for (const tid of first.turnIds ?? []) await router.waitForTurn(ROOM, tid);
+
+	// 下一次单独 @B：必须看到 A 的终稿（不能因水位直跳 seq=3 而漏看 seq=2），且不重复注入 B 自己的终稿
+	const second = await router.send({ roomSessionId: ROOM, content: "结合 A 的看法继续", mentions: ["worker-b"], operationId: "op-watermark-2" });
+	await router.waitForTurn(ROOM, second.turnId);
+	const bSecondPrompt = promptsByAgent["worker-b"]?.[1] ?? "";
+	assert.match(bSecondPrompt, /worker-a-独特结论/, "B 必须读到并行期间 A 先落定的终稿");
+	assert.doesNotMatch(bSecondPrompt, /worker-b-独特结论/, "B 不应重复注入自己已发布过的终稿");
+});
+
+test("RoomMessageRouter: aborted/failed 半成品绝不作为 kind=message 污染公共上下文（P0 防泄漏）", async () => {
+	const { events, router } = await makeRouter({ bindings: "all" });
+	(router as unknown as { deps: { runner: RoomParticipantRunner } }).deps.runner = {
+		run: async (input) => {
+			await input.markInputDurable();
+			return { status: "cancelled", terminalReason: "aborted", finalContent: "不应公开的半成品文本" };
+		},
+	};
+	const sent = await router.send({ roomSessionId: ROOM, content: "执行长任务", mentions: ["worker-a"], operationId: "op-partial-1" });
+	await router.waitForTurn(ROOM, sent.turnId);
+	const stored = await events.read(ROOM);
+	const reply = stored.find((event) => event.actor.kind === "agent");
+	assert.equal(reply?.kind, "terminal");
+	assert.doesNotMatch(reply?.content ?? "", /不应公开的半成品文本/);
 });

@@ -3,7 +3,7 @@ export const PROVIDERS=['tavily','deepseek','grok'];
 export const DEFAULT_CONFIG={enabled:false,fetchEnabled:true,fetchFallbackEnabled:false,defaultScope:'global',fallbackEnabled:true,crossCheckEnabled:false,maxProviderAttempts:2,domesticOrder:['deepseek','tavily','grok'],globalOrder:['grok','tavily','deepseek'],proxyUrl:'',providers:{tavily:{enabled:false,model:'',searchDepth:'basic'},deepseek:{enabled:false},grok:{enabled:false,model:'grok-4.7',webEnabled:true,xEnabled:true}}};
 const KEYS={tavily:'TAVILY_API_KEY',deepseek:'DEEPSEEK_API_KEY',grok:'XAI_API_KEY'};
 export const PROVIDER_KEYS=KEYS;
-export class SearchError extends Error {constructor(message,category='provider_error'){super(message);this.category=category;}}
+class SearchError extends Error {constructor(message,category='provider_error'){super(message);this.category=category;}}
 function choice(value,values,fallback,name) {if(value===undefined) return fallback; if(!values.includes(value)) throw new SearchError(`${name} 无效`,'invalid_request'); return value;}
 function list(value,max,name,pattern) {if(value===undefined) return []; if(!Array.isArray(value)||value.length>max||value.some(v=>typeof v!=='string'||!pattern.test(v))) throw new SearchError(`${name} 无效或数量超限`,'invalid_request');return [...new Set(value.map(v=>v.toLowerCase()))];}
 export function searchRequest(raw) {
@@ -87,7 +87,7 @@ function requestBody(provider,req,options) {
   const domains=req.include_domains.length?` Only cite these domains: ${req.include_domains.join(', ')}.`:req.exclude_domains.length?` Exclude these domains: ${req.exclude_domains.join(', ')}.`:'';
   return {model:options.model,input:`Use the enabled server-side search tools. Return concise evidence with source URLs. ${req.scope==='domestic'?'Prefer Chinese mainland public sources.':''}${domains}\n${req.query}`,tools,max_output_tokens:1400};
 }
-export async function providerSearch(provider,req,key,config,signal,transport=requestURL) {
+async function providerSearch(provider,req,key,config,signal,transport=requestURL) {
   const endpoint={tavily:'https://api.tavily.com/search',deepseek:'https://api.deepseek.com/v1/tools/search',grok:'https://api.x.ai/v1/responses'}[provider];
   const body=requestBody(provider,req,config.providers[provider]);
   const res=await transport(endpoint,{method:'POST',body:JSON.stringify(body),headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},proxy:config.proxyUrl,signal,timeoutMs:provider==='grok'?60000:30000,maxBytes:2*1024*1024});
@@ -121,7 +121,7 @@ export async function search(raw,state,signal,transport=requestURL) {
   return {selected_provider:results[0].provider,providers:results.map(r=>r.provider),resolved_scope:req.scope,resolved_source:req.source,sources,answer_context:results.map(r=>r.answer_context).filter(Boolean).join('\n\n'),attempts,warnings,usage:Object.fromEntries(results.map(r=>[r.provider,r.usage]))};
 }
 function entities(text) {return text.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi,(_,e)=>{if(e[0]==='#'){const n=parseInt(e.slice(e[1].toLowerCase()==='x'?2:1),e[1].toLowerCase()==='x'?16:10);return n>0&&n<=0x10ffff?String.fromCodePoint(n):'';}return {amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' '}[e.toLowerCase()]??'';});}
-export function htmlToMarkdown(html,url) {
+function htmlToMarkdown(html,url) {
   const title=entities(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]??new URL(url).hostname).trim();
   let body=html.replace(/<!--[^]*?-->/g,'').replace(/<(script|style|noscript|svg|nav|footer|header)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,'');
   body=body.match(/<(?:article|main)\b[^>]*>([\s\S]*?)<\/(?:article|main)>/i)?.[1]??body;

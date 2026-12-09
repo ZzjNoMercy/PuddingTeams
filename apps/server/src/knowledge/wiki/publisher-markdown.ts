@@ -2,18 +2,15 @@ import { lstat, link, mkdir, readFile, rename, unlink, writeFile } from "node:fs
 import path from "node:path";
 import { parseNoteFrontmatter, parseNoteFrontmatterFields, type KnowledgeAcceptanceStore } from "../acceptance.js";
 import type { KnowledgeBindingRegistry } from "../bindings.js";
-import { assertReviewMatchesBatch, type KnowledgeBinding, type PublicationBatch, type PublicationFile, type ReviewDecision } from "../contracts.js";
+import { assertReviewMatchesBatch, isControlDocument, withKnowledgeMutation, type KnowledgeBinding, type PublicationBatch, type PublicationFile, type ReviewDecision, type WikiPublisher } from "../contracts.js";
 import { hashBufferSha256 } from "../hashing.js";
 import type { KnowledgeObjectStore } from "../objects.js";
 import { checkedKnowledgeRoot, readNoteBytes, withinKnowledgeRoot, type KnowledgeObservationService } from "../observation.js";
 import type { KnowledgeSearchIndex } from "../search-index.js";
-import type { WikiPublisher } from "../contracts.js";
 import type { ReviewStore } from "./review-store.js";
 import { PublishJournal, type PublishFileRecord, type StoredPublishOperation } from "./publish-journal.js";
-import { publicationContextChanges } from "./publication-context.js";
-import { isControlDocument } from "../note-paths.js";
+import { publicationContextChanges } from "./decide.js";
 import { assertImageBatchIntegrity, readImageDiskBytes } from "../image-publication.js";
-import { withKnowledgeMutation } from "../mutation-lock.js";
 
 /** 测试注入用的模拟进程崩溃：publisher 不捕获、不收敛，直接穿出 onApproved。 */
 export class PublishCrashError extends Error {}

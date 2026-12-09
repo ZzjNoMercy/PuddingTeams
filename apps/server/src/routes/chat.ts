@@ -12,7 +12,7 @@ import type { TeamsStore } from "../store/teams.js";
 import { directTaskId, directWorkerFor, dispatchDirectMessage } from "../agent-runtime/direct-dispatch.js";
 import type { AgentInvoker } from "../agent-runtime/invoker.js";
 import type { DelegationStore } from "../agent-runtime/delegation-store.js";
-import { config } from "../config.js";
+import { assertWsOrigin } from "../platform/route-helpers.js";
 import type { WorkStateStore } from "../store/work-state.js";
 import { identifyUploads, type UploadInput, type UploadStore } from "../store/uploads.js";
 import { getAgentDir, type PromptOptions } from "@earendil-works/pi-coding-agent";
@@ -341,41 +341,6 @@ export async function registerChatRoutes(
 			if (err instanceof ProviderRecoveryRequiredError) return reply.code(503).send({ error: err.message, code: "provider_recovery_required" });
 			if (err instanceof CustomProviderDurabilityError) return reply.code(503).send({ error: err.message, code: "provider_write_uncertain" });
 			throw err;
-		}
-	});
-
-	app.get("/api/sessions", async () => ({ sessions: await store.list() }));
-
-	app.delete<{ Params: { id: string } }>("/api/sessions/:id", async (req, reply) => {
-		try {
-			if (await participantSessionOf(teams, req.params.id)) {
-				return reply.code(409).send({ error: "Participant Session 由房间管理；请删除 RoomSession", code: "participant_session_managed" });
-			}
-			let existed = false;
-			const preflight = async () => {
-				const context = await requireActiveSessionContext(req.params.id);
-				const owner = context?.window;
-				if (owner?.sessions.length === 1) throw new Error("窗口至少要保留一个会话");
-			};
-			const remove = async () => {
-				// A fresh window session may only exist as a config (pi writes the
-				// session file lazily) — clean the window store regardless, and only
-				// 404 when nothing existed at all.
-				const inWindow = teams ? await teams.windowForSession(req.params.id) : undefined;
-				const removed = await store.remove(req.params.id);
-				await teams?.removeSessionFromWindows(req.params.id);
-				await workStates?.removeSession(req.params.id);
-				existed = removed || Boolean(inWindow);
-			};
-			if (invoker) await invoker.closeManagerSession(req.params.id, preflight, remove);
-			else {
-				await preflight();
-				await remove();
-			}
-			if (!existed) return reply.code(404).send({ error: "session not found" });
-			return reply.code(204).send();
-		} catch (err) {
-			return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
 		}
 	});
 
@@ -854,23 +819,7 @@ export async function registerChatRoutes(
 		{ websocket: true },
 		async (socket, req) => {
 			const sessionId = req.params.id;
-			// Browsers always send Origin on cross-origin upgrades; native
-			// clients (curl/node) may omit it — allow those, block foreign pages.
-			// 发行态同源托管：server 可能绑 0.0.0.0 从局域网 IP/主机名访问，
-			// Origin 与请求 Host 一致即同源，无需进白名单。
-			const origin = req.headers.origin;
-			let sameOrigin = false;
-			if (origin) {
-				try {
-					sameOrigin = new URL(origin).host === req.headers.host;
-				} catch {
-					sameOrigin = false;
-				}
-			}
-			if (origin && !sameOrigin && !config.allowedOrigins.includes(origin)) {
-				socket.close(1008, "origin not allowed");
-				return;
-			}
+			if (!assertWsOrigin(socket, req)) return;
 			let sockets = socketsBySession.get(sessionId);
 			if (!sockets) {
 				sockets = new Set();

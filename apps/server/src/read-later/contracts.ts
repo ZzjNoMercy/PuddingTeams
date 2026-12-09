@@ -1,3 +1,5 @@
+import { DomainError } from "../platform/domain-error.js";
+
 export type ReadingStatus = "unread" | "read" | "archived";
 export type ParseStatus =
   | "queued"
@@ -109,19 +111,7 @@ export interface Promotion {
 export type MarkReadInput =
   | { scope: "all" }
   | { scope: "selected"; items: Array<{ id: string; expectedRevision: number }> };
-export class ReadLaterError extends Error {
-  constructor(
-    readonly code:
-      | "invalid_input"
-      | "not_found"
-      | "conflict"
-      | "capture_failed"
-      | "unavailable",
-    message: string,
-  ) {
-    super(message);
-  }
-}
+export class ReadLaterError extends DomainError<"invalid_input" | "not_found" | "conflict" | "capture_failed" | "unavailable"> {}
 export function cleanText(value: unknown, max: number, label: string): string {
   if (
     typeof value !== "string" ||

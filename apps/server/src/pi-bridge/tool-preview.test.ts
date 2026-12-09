@@ -78,10 +78,8 @@ test("manager：分组齐全，knowledge direct/deferred 拆分正确，tool_sea
 		"knowledge_task_write",
 		"knowledge_task_edit",
 		"knowledge_task_grep",
-		"knowledge_task_find",
 		"knowledge_prepare_candidate",
 		"knowledge_submit_candidate",
-		"knowledge_publish_candidate",
 		"knowledge_publish_task",
 	]);
 
@@ -177,10 +175,8 @@ test("wiki：无 native/orchestration/calendar/mcp 组，knowledge 9 个全 dire
 			"knowledge_task_write",
 			"knowledge_task_edit",
 			"knowledge_task_grep",
-			"knowledge_task_find",
 			"knowledge_prepare_candidate",
 			"knowledge_submit_candidate",
-			"knowledge_publish_candidate",
 			"knowledge_publish_task",
 			"knowledge_curation_status",
 		],

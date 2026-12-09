@@ -1,10 +1,9 @@
-import type { WikiPublisher } from "../contracts.js";
+import type { KnowledgeBinding, PublicationBatch, ReviewDecision, WikiPublisher } from "../contracts.js";
 import type { KnowledgeAuditChannel, KnowledgeAuditStore } from "../audit-store.js";
+import { readKnowledgeOperationContract } from "../observation.js";
 import type { PublishJournal } from "./publish-journal.js";
-import type { ReviewStore, StoredReviewBatch } from "./review-store.js";
-import type { ReviewDecision } from "../contracts.js";
+import { ReviewStoreError, type ReviewStore, type StoredReviewBatch } from "./review-store.js";
 import type { CuratorJob } from "../curator-jobs.js";
-import { ReviewStoreError } from "./review-store.js";
 
 export interface KnowledgeDecisionActor {
 	id: string;
@@ -136,4 +135,35 @@ export function createAgentPublisher(deps: DecideAndPublishDeps): (job: CuratorJ
 			throw error;
 		}
 	};
+}
+
+/** Compare a frozen candidate with the current library; also used for read-only diagnostics. */
+export async function publicationContextChanges(batch: PublicationBatch, binding: KnowledgeBinding): Promise<string[]> {
+	const changes: string[] = [];
+	if (batch.rootIdentity !== binding.rootIdentity) changes.push("知识库所在文件夹已变化");
+	if (batch.bindingRevision !== binding.bindingRevision) changes.push("知识库连接配置已更新");
+	if (batch.trustRevision !== binding.trustRevision) changes.push("知识库授权已变化");
+	if (batch.schemaHash !== binding.schemaRef?.hash) changes.push("知识库结构已更新，候选仍按旧结构生成");
+	if (Object.hasOwn(batch, "contractHash") && ((await readKnowledgeOperationContract(binding))?.hash ?? null) !== batch.contractHash) {
+		changes.push("知识库整理规则已更新，候选仍按旧规则生成");
+	}
+	return changes;
+}
+
+/** Must run inside the library mutation lock when accepting a resolution. */
+export async function conflictResolutionBlock(record: StoredReviewBatch, journal: Pick<PublishJournal, "list">): Promise<string | null> {
+	if (record.status !== "conflict") return "批次已变化，请刷新后再处理";
+	if (record.conflictClosure) return "此冲突已经关闭";
+	const operations = (await journal.list()).filter(op => op.batchId === record.batch.id && op.bindingId === record.batch.bindingId && op.ownerId === record.ownerId);
+	if (operations.length === 0 && record.conflictReason !== "review_window_expired") return "缺少发布核对记录，暂时不能关闭或重新整理";
+	if (operations.some(op => ["queued", "running", "unknown"].includes(op.state) || op.committedGroups.length > 0 || op.files.some(file =>
+		["applied", "uncertain"].includes(file.status) || (file.status !== "rolled_back" && file.receipts.some(receipt => ["write", "verify"].includes(receipt.step)))))) {
+		return "这批发布仍有未确认或已写入的内容，请先完成发布对账";
+	}
+	return null;
+}
+
+export async function assertConflictResolution(record: StoredReviewBatch, journal: Pick<PublishJournal, "list">): Promise<void> {
+	const blocked = await conflictResolutionBlock(record, journal);
+	if (blocked) throw new ReviewStoreError("conflict", blocked);
 }

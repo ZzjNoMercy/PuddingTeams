@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { SerialQueue, writeAtomicJson } from "./atomic-json.js";
 
 /** Workspace 信任门（迁移方案 §7）：可注入资源的三类来源。 */
 export type WorkspaceResourceKind = "context" | "skills" | "prompts";
@@ -100,7 +101,7 @@ interface WorkspacesFile {
 /** 平台管理的项目身份。Window/Session/Delegation 只引用 workspaceId。 */
 export class WorkspaceStore {
 	private readonly file: string;
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 
 	constructor(
 		stateDir: string,
@@ -114,9 +115,7 @@ export class WorkspaceStore {
 	}
 
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(fn, fn);
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
+		return this.queue.run(fn);
 	}
 
 	private async load(): Promise<WorkspacesFile> {
@@ -148,11 +147,8 @@ export class WorkspaceStore {
 			: { state: "pending", policyVersion: WORKSPACE_TRUST_POLICY_VERSION };
 	}
 
-	private async write(data: WorkspacesFile): Promise<void> {
-		await mkdir(path.dirname(this.file), { recursive: true });
-		const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-		await writeFile(tmp, JSON.stringify(data, null, 2) + "\n", "utf-8");
-		await rename(tmp, this.file);
+	private write(data: WorkspacesFile): Promise<void> {
+		return writeAtomicJson(this.file, data, { pretty: true, fsync: false, dirSync: false, exclusive: false });
 	}
 
 	private static async validateDirectory(input: string): Promise<{ rootPath: string; canonicalPath: string }> {

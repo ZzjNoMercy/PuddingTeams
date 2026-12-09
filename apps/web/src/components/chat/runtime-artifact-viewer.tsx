@@ -40,7 +40,7 @@ function previewForName(name: string): PreviewKind {
 	if (extension === "md" || extension === "mdx") return "markdown";
 	if (extension === "json" || extension === "jsonl") return "json";
 	if (extension === "csv" || extension === "tsv") return "csv";
-	if (["txt", "log", "yaml", "yml", "toml", "xml", "html", "css", "js", "jsx", "ts", "tsx", "py", "sh", "zsh", "sql", "rs", "go", "java"].includes(extension)) return "text";
+	if (["txt", "log", "yaml", "yml", "toml", "xml", "html", "htm", "svg", "css", "js", "jsx", "ts", "tsx", "py", "sh", "zsh", "sql", "rs", "go", "java"].includes(extension)) return "text";
 	return "external";
 }
 
@@ -73,6 +73,40 @@ const safeMarkdownComponents = {
 	img: ({ alt }: ComponentProps<"img">) => <span className="runtime-file-blocked-image">[外部图片未自动加载：{alt || "无标题"}]</span>,
 };
 
+function HtmlInlinePreview({ name, content }: { name: string; content: string }) {
+	const [showSource, setShowSource] = useState(false);
+	return (
+		<div className="flex h-full min-h-[360px] flex-col">
+			<div className="flex items-center justify-end gap-1 border-b border-border/60 px-3 py-1.5 text-xs">
+				<button
+					type="button"
+					className={`rounded px-2 py-0.5 ${!showSource ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+					onClick={() => setShowSource(false)}
+				>
+					预览
+				</button>
+				<button
+					type="button"
+					className={`rounded px-2 py-0.5 ${showSource ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+					onClick={() => setShowSource(true)}
+				>
+					源码
+				</button>
+			</div>
+			{showSource ? (
+				<pre className="runtime-file-code flex-1">{content}</pre>
+			) : (
+				<iframe
+					title={name}
+					sandbox="allow-scripts"
+					srcDoc={content}
+					className="min-h-[360px] w-full flex-1 border-0 bg-white"
+				/>
+			)}
+		</div>
+	);
+}
+
 function Preview({ item, content, loading, error }: { item: ViewerItem; content: string; loading: boolean; error: string | null }) {
 	if (item.state === "deleted") return <div className="runtime-file-empty">这个文件已从当前工作副本删除。</div>;
 	if (item.preview === "external") {
@@ -102,6 +136,9 @@ function Preview({ item, content, loading, error }: { item: ViewerItem; content:
 				<table><tbody>{preview.rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => rowIndex === 0 ? <th key={cellIndex}>{cell}</th> : <td key={cellIndex}>{cell}</td>)}</tr>)}</tbody></table>
 			</div>
 		) : <div className="runtime-file-empty">文件为空</div>;
+	}
+	if (item.extension === "html" || item.extension === "htm") {
+		return <HtmlInlinePreview key={item.id} name={item.name} content={content} />;
 	}
 	return <pre className="runtime-file-code">{content}</pre>;
 }

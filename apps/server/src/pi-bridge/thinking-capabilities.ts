@@ -58,19 +58,6 @@ export function thinkingCapabilityOverrides(): Readonly<Record<string, ThinkingC
 	return THINKING_CAPABILITY_OVERRIDES;
 }
 
-/** 某模型是否有平台侧能力声明。 */
-export function thinkingCapabilityOverrideFor(provider: string, modelId: string): ThinkingCapabilityOverride | undefined {
-	return THINKING_CAPABILITY_OVERRIDES[`${provider}/${modelId}`];
-}
-
-/** 把能力声明转成 models.json 的 modelOverrides 条目。 */
-export function toModelOverride(entry: ThinkingCapabilityOverride): Record<string, unknown> {
-	return {
-		...(entry.thinkingLevelMap ? { thinkingLevelMap: entry.thinkingLevelMap } : {}),
-		...(entry.supportsReasoningEffort === undefined ? {} : { compat: { supportsReasoningEffort: entry.supportsReasoningEffort } }),
-	};
-}
-
 /** 全表转成 `applyThinkingCapabilityOverrides` 需要的形状。 */
 export function toModelOverrideEntries(): Record<string, { supportsReasoningEffort?: boolean; thinkingLevelMap?: Record<string, string | null> }> {
 	const out: Record<string, { supportsReasoningEffort?: boolean; thinkingLevelMap?: Record<string, string | null> }> = {};

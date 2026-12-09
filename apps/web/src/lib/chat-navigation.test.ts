@@ -21,4 +21,23 @@ test("folder identity separates identical names and default cwd; search includes
  assert.equal(groupChatNavigation(rows,"project","MANAGER",false).flatMap(g=>g.items).length,4);
  assert.equal(navigationTitle(item("",{title:"新对话",firstMessage:"First line\nsecond"})),"First line");
  assert.equal(navigationTitle(item("",{title:"",firstMessage:"(no messages)"})),"新聊天");
+ assert.equal(navigationTitle(item("",{roomType:"group",roomName:"科技信息部核心群",title:"新对话",firstMessage:"请分析数据"})),"请分析数据");
+ assert.equal(navigationTitle(item("",{roomType:"group",roomName:"科技信息部核心群",title:"Q3专项分支",firstMessage:"请分析数据"})),"Q3专项分支");
+});
+test("group rooms are top-level independent of Manager and Workers in agent view",()=>{
+ const rows=[
+  item("solo-1",{roomId:"solo",roomType:"solo"}),
+  item("rs-1",{roomId:"grp-1",roomType:"group",roomName:"小团伙",title:"新对话"}),
+  item("rs-2",{roomId:"grp-1",roomType:"group",roomName:"小团伙",title:"预算核对"}),
+  item("worker-1",{roomId:"dir-1",ownerAgentId:"alpha",agentName:"Alpha",roomType:"direct"}),
+ ];
+ const agentGroups=groupChatNavigation(rows,"agent","",false);
+ assert.deepEqual(agentGroups.map(g=>g.id),["group:grp-1","agent:manager","agent:alpha"]);
+ assert.equal(agentGroups[0]!.roomId,"grp-1");
+ assert.equal(agentGroups[0]!.name,"小团伙");
+ assert.equal(agentGroups[0]!.items.length,2);
+ assert.deepEqual(agentGroups[1]!.items.map(i=>i.sessionId),["solo-1"]);
+ const projectGroups=groupChatNavigation(rows,"project","",false);
+ assert.equal(projectGroups.length,1);
+ assert.equal(projectGroups[0]!.items.length,4);
 });

@@ -2,24 +2,25 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
 	RoomContextTooLargeError,
-	buildRoomContext,
+	buildAdaptiveRoomContext,
 	type BuiltRoomContext,
 } from "./room-context.js";
-import { RoomEventStore, type RoomAttachmentRef, type RoomEvent } from "./room-event-store.js";
+import { RoomEventStore, type RoomAttachmentRef, type RoomEvent, type RoomEventToolSummary } from "./room-event-store.js";
 import {
+	ACTIVE_TURN_STATUSES,
 	ParticipantTurnStore,
-	type ParticipantInput,
 	type ParticipantTurn,
 	type ParticipantTurnExecution,
 	type ParticipantTurnStatus,
 } from "./participant-turn-store.js";
 import type { ParticipantBinding, ParticipantBindingPort } from "./participant-binding-registry.js";
-import { RoomTurnService, type ProjectionResult } from "./room-turn-service.js";
+import { RoomTurnService, type ProjectionResult, type TurnFinishMeta } from "./room-turn-service.js";
 import { RoomOperationStore } from "./room-operation-store.js";
 import { withRoomAdmissionLock } from "./room-admission-lock.js";
 import { publicTurn, type RoomEventBus } from "./room-event-bus.js";
 import type { RoomActivityStore } from "./room-activity-store.js";
 import type { RoomFanoutStore } from "./room-fanout-store.js";
+import type { RoomSummaryCache } from "./room-summary-cache.js";
 
 /**
  * 房间消息路由（方案 §6、§8.1、§8.2、§19.2、§21.2）。
@@ -59,6 +60,8 @@ export interface RoomParticipantRunnerInput {
 	prompt: string;
 	context: BuiltRoomContext;
 	signal?: AbortSignal;
+	/** direct_chat 等执行载体接单后立即写入 execution/delegationIds，支持运行中 cancel 与实时投影。 */
+	onExecutionStarted?(execution: ParticipantTurnExecution, delegationIds?: string[]): Promise<void>;
 	/** runner 在组合输入真正落盘/接单后调用；调用前 accepted 不会返回。 */
 	markInputDurable(agentUserEntryId?: string): Promise<void>;
 }
@@ -69,6 +72,10 @@ export interface RoomParticipantRunnerResult {
 	terminalReason?: string;
 	execution?: ParticipantTurnExecution;
 	delegationIds?: string[];
+	fromEntryId?: string;
+	toEntryId?: string;
+	durationMs?: number;
+	toolSummary?: RoomEventToolSummary;
 }
 
 export interface RoomParticipantFollowUpInput {
@@ -105,11 +112,20 @@ export interface RoomMessageRouterDeps {
 	runner: RoomParticipantRunner;
 	/** 目标还没有 ParticipantBinding 时创建（P0-A 由测试夹具提供）。 */
 	ensureParticipant?: (roomSessionId: string, agentId: string) => Promise<ParticipantBinding>;
+	/** 每次发送前校验成员当前仍属于房间且未被停用（即使 active binding 已存在）。 */
+	validateParticipant?: (roomSessionId: string, agentId: string) => Promise<void>;
 	managerAgentId: string;
 	agentNames?: Record<string, string>;
+	/** 动态获取最新展示名映射（优于静态 agentNames）。 */
+	resolveAgentNames?: () => Promise<Record<string, string>>;
 	budget: RoomContextBudget;
+	/** 房间级滚动公共摘要缓存（§4.4 单次超长历史压缩）。 */
+	summaryCache?: RoomSummaryCache;
+	/** 超过该舒适阈值时自动启用滚动公共摘要 + 近期原文；默认 40,000 字符。 */
+	comfortContextChars?: number;
 	bus?: RoomEventBus;
 	activity?: RoomActivityStore;
+	/** 保留以兼容旧启动清理；并行多 @ 不再依赖串行 fanout 计划。 */
 	fanouts?: RoomFanoutStore;
 	knowledge?: {
 		ownerId: string;
@@ -137,13 +153,13 @@ export interface SendRoomMessageResult {
 	persistence?: "durable" | "pending";
 	roomEventId: string;
 	turnId: string;
+	/** 多 @ 并行扇出时返回全部创建的 Turn ID。 */
+	turnIds?: string[];
 	status: ParticipantTurnStatus;
 	replayed: boolean;
 }
 
-const ACTIVE_STATUSES: ReadonlySet<ParticipantTurnStatus> = new Set([
-	"admitted", "running", "waiting_input", "reconciling", "unknown",
-]);
+const ACTIVE_STATUSES = ACTIVE_TURN_STATUSES;
 
 function hashText(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
@@ -170,16 +186,14 @@ function effectiveBudget(budget: RoomContextBudget): number {
 
 export class RoomMessageRouter {
 	private readonly executions = new Map<string, Promise<void>>();
-	private readonly fanouts = new Map<string, {
-		roomSessionId: string;
-		sourceEventId: string;
-		operationId: string;
-		targets: RoomParticipantTarget[];
-		nextIndex: number;
-	}>();
-	private readonly turnFanout = new Map<string, string>();
+	private readonly abortControllers = new Map<string, AbortController>();
 
 	constructor(private readonly deps: RoomMessageRouterDeps) {}
+
+	/** 通知正在运行的 Turn 取消（搭配 sessions.abort / invoker.cancel 使用）。 */
+	signalAbort(roomSessionId: string, turnId: string): void {
+		this.abortControllers.get(this.executionKey(roomSessionId, turnId))?.abort();
+	}
 
 	/** 活动读模型不得阻断准入/投影；失败只丢投影，重启可重建。 */
 	private async knowledgeSourceIds(eventId: string, binding: ParticipantBinding, text: string, attachments?: RoomAttachmentRef[]): Promise<string[] | undefined> {
@@ -219,13 +233,14 @@ export class RoomMessageRouter {
 		return `${roomSessionId}\u0000${turnId}`;
 	}
 
-	/** 结构化接收人：首期只接受 0 或 1 个 mention。 */
+	/** 结构化接收人：校验成员有效性（即使已有 active binding）并按需懒建。 */
 	async resolveTargets(roomSessionId: string, mentions: readonly string[]): Promise<RoomParticipantTarget[]> {
 		const unique = [...new Set(mentions)];
 		if (unique.length !== mentions.length) throw new RoomMessageError("invalid_mentions", "mentions 不能重复");
 		if (!unique.length) return [await this.resolveTarget(roomSessionId, [])];
 		const targets: RoomParticipantTarget[] = [];
 		for (const agentId of unique) {
+			if (this.deps.validateParticipant) await this.deps.validateParticipant(roomSessionId, agentId);
 			let binding = await this.deps.bindings.get(roomSessionId, agentId);
 			if (!binding && this.deps.ensureParticipant) binding = await this.deps.ensureParticipant(roomSessionId, agentId);
 			if (!binding) throw new RoomMessageError("participant_binding_required", `agent ${agentId} 没有可用的 ParticipantSession`);
@@ -237,17 +252,73 @@ export class RoomMessageRouter {
 	async resolveTarget(roomSessionId: string, mentions: readonly string[]): Promise<RoomParticipantTarget> {
 		const unique = [...new Set(mentions)];
 		if (unique.length !== mentions.length) throw new RoomMessageError("invalid_mentions", "mentions 不能重复");
-		if (unique.length > 1) throw new RoomMessageError("invalid_mentions", "首期一次只支持一个 mention");
+		if (unique.length > 1) throw new RoomMessageError("invalid_mentions", "单目标解析只接受至多一个 mention");
 		const agentId = unique[0] ?? this.deps.managerAgentId;
+		if (this.deps.validateParticipant) await this.deps.validateParticipant(roomSessionId, agentId);
 		let binding = await this.deps.bindings.get(roomSessionId, agentId);
 		if (!binding && this.deps.ensureParticipant) binding = await this.deps.ensureParticipant(roomSessionId, agentId);
 		if (!binding) throw new RoomMessageError("participant_binding_required", `agent ${agentId} 没有可用的 ParticipantSession`);
 		return { agentId: binding.agentId, agentSessionId: binding.agentSessionId, role: binding.role };
 	}
 
-	private async activeTurn(roomSessionId: string): Promise<ParticipantTurn | undefined> {
+	private async activeTurns(roomSessionId: string): Promise<ParticipantTurn[]> {
 		const turns = await this.deps.turns.list(roomSessionId);
-		return turns.find((turn) => ACTIVE_STATUSES.has(turn.status));
+		return turns.filter((turn) => ACTIVE_STATUSES.has(turn.status));
+	}
+
+	private async activeTurnForSession(roomSessionId: string, agentSessionId: string): Promise<ParticipantTurn | undefined> {
+		const active = await this.activeTurns(roomSessionId);
+		return active.find((turn) => turn.agentSessionId === agentSessionId);
+	}
+
+	private async buildContext(params: {
+		roomSessionId: string;
+		events: readonly RoomEvent[];
+		after?: string;
+		through?: string;
+		allowNonTailCutoff?: boolean;
+		eventId: string;
+		content: string;
+		mentions: string[];
+		attachments?: RoomAttachmentRef[];
+		targetAgentId: string;
+		targetAgentSessionId?: string;
+	}): Promise<BuiltRoomContext> {
+		const agentNames = this.deps.resolveAgentNames
+			? await this.deps.resolveAgentNames().catch(() => this.deps.agentNames ?? {})
+			: this.deps.agentNames;
+		let skipTurnIds: Set<string> | undefined;
+		if (params.targetAgentSessionId) {
+			const turns = await this.deps.turns.list(params.roomSessionId);
+			const ownIds = turns
+				.filter((turn) => turn.agentSessionId === params.targetAgentSessionId && turn.status === "completed")
+				.map((turn) => turn.id);
+			if (ownIds.length) skipTurnIds = new Set(ownIds);
+		}
+		try {
+			return await buildAdaptiveRoomContext({
+				roomSessionId: params.roomSessionId,
+				events: params.events,
+				...(params.after ? { after: params.after } : {}),
+				...(params.through ? { through: params.through } : {}),
+				...(params.allowNonTailCutoff ? { allowNonTailCutoff: true } : {}),
+				...(skipTurnIds ? { skipTurnIds } : {}),
+				current: {
+					eventId: params.eventId,
+					content: params.content,
+					mentions: params.mentions,
+					...(params.attachments?.length ? { attachments: params.attachments } : {}),
+					targetAgentName: agentNames?.[params.targetAgentId] ?? params.targetAgentId,
+				},
+				maxChars: effectiveBudget(this.deps.budget),
+				...(this.deps.summaryCache ? { summaryCache: this.deps.summaryCache } : {}),
+				...(this.deps.comfortContextChars !== undefined ? { comfortChars: this.deps.comfortContextChars } : {}),
+				...(agentNames ? { agentNames } : {}),
+			});
+		} catch (error) {
+			if (error instanceof RoomContextTooLargeError) throw new RoomMessageError("context_too_large", error.message);
+			throw error;
+		}
 	}
 
 	/** 准入返回后执行在后台继续；测试/调用方可用 waitForTurn 等终态。 */
@@ -270,10 +341,21 @@ export class RoomMessageRouter {
 					&& replay.roomEventId && replay.participantTurnId) {
 					const turn = await this.deps.turns.get(input.roomSessionId, replay.participantTurnId);
 					if (!turn) throw new RoomMessageError("message_delivery_unconfirmed", "消息账本指向的 Turn 不存在；请刷新时间线核对");
-					const durable = turn.inputs.some((item) => item.operationId === input.operationId && item.persistence === "durable");
+					const durable = turn.inputs.some((item) =>
+						(item.operationId === input.operationId || item.operationId.startsWith(`${input.operationId}::`))
+						&& item.persistence === "durable");
 					if (!durable) throw new RoomMessageError("message_delivery_unconfirmed", "输入尚未落盘；请刷新时间线核对");
 					if (replay.phase !== "accepted") await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "accepted");
-					return { roomEventId: replay.roomEventId, turnId: replay.participantTurnId, status: turn.status, replayed: true };
+					const allForEvent = (await this.deps.turns.list(input.roomSessionId))
+						.filter((item) => item.sourceRoomEventId === replay.roomEventId)
+						.map((item) => item.id);
+					return {
+						roomEventId: replay.roomEventId,
+						turnId: replay.participantTurnId,
+						...(allForEvent.length > 1 ? { turnIds: allForEvent } : {}),
+						status: turn.status,
+						replayed: true,
+					};
 				}
 				if (replay.phase === "participant_bound" && replay.participantTurnId) {
 					const turn = await this.deps.turns.get(input.roomSessionId, replay.participantTurnId);
@@ -292,15 +374,20 @@ export class RoomMessageRouter {
 				} else throw error;
 			}
 			if (delivery === "followUp") {
-				const active = await this.activeTurn(input.roomSessionId);
-				if (!active || active.id !== input.expectedParticipantTurnId) {
+				const active = (await this.activeTurns(input.roomSessionId))
+					.find((turn) => turn.id === input.expectedParticipantTurnId);
+				if (!active) {
 					throw new RoomMessageError("invalid_delivery", "followUp 的目标回合已不活动");
 				}
 				const binding = await this.deps.bindings.findActiveBySession(input.roomSessionId, active.agentSessionId);
 				if (!binding) throw new RoomMessageError("participant_binding_required", "followUp 的 ParticipantSession 没有 active binding");
-				if (input.mentions.length > 0 && !input.mentions.includes(binding.agentId)) {
+				if (input.mentions.length > 1) {
+					throw new RoomMessageError("invalid_delivery", "followUp 只能发给当前回合的单个 Participant");
+				}
+				if (input.mentions.length === 1 && input.mentions[0] !== binding.agentId) {
 					throw new RoomMessageError("invalid_delivery", `followUp 的 mentions 必须指向当前 Participant: ${binding.agentId}`);
 				}
+				if (this.deps.validateParticipant) await this.deps.validateParticipant(input.roomSessionId, binding.agentId);
 				if (!this.deps.runner.followUp
 					|| (this.deps.runner.supportsFollowUp && !(await this.deps.runner.supportsFollowUp(binding)))) {
 					throw new RoomMessageError("participant_delivery_unsupported", "当前 Participant 不支持原生 followUp");
@@ -313,24 +400,15 @@ export class RoomMessageRouter {
 					...(input.attachments?.length ? { attachments: input.attachments } : {}),
 					createdAt: this.now(),
 				};
-				let followContext: BuiltRoomContext;
-				try {
-					followContext = buildRoomContext({
-						roomSessionId: input.roomSessionId,
-						events,
-						...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
-						current: {
-							eventId, content, mentions,
-							...(input.attachments?.length ? { attachments: input.attachments } : {}),
-							targetAgentName: this.deps.agentNames?.[binding.agentId] ?? binding.agentId,
-						},
-						maxChars: effectiveBudget(this.deps.budget),
-						...(this.deps.agentNames ? { agentNames: this.deps.agentNames } : {}),
-					});
-				} catch (error) {
-					if (error instanceof RoomContextTooLargeError) throw new RoomMessageError("context_too_large", error.message);
-					throw error;
-				}
+				const followContext = await this.buildContext({
+					roomSessionId: input.roomSessionId,
+					events,
+					...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
+					eventId, content, mentions,
+					...(input.attachments?.length ? { attachments: input.attachments } : {}),
+					targetAgentId: binding.agentId,
+					targetAgentSessionId: binding.agentSessionId,
+				});
 				const reserved = await this.deps.operations.reserveMessage(input.roomSessionId, { key: input.operationId, requestHash: hash });
 				if (!reserved.created) throw new RoomMessageError("message_delivery_unconfirmed", "消息操作已存在但未确认 accepted");
 				const sourceIds = await this.knowledgeSourceIds(eventId, binding, content, input.attachments);
@@ -372,13 +450,10 @@ export class RoomMessageRouter {
 				try {
 					disposition = await pendingDurable;
 				} catch (error) {
-					// 排队后输入落盘由 watcher 负责；runner 抛错表示 SDK 拒绝受理。
 					throw error instanceof RoomMessageError ? error
 						: new RoomMessageError("participant_delivery_unsupported", error instanceof Error ? error.message : String(error));
 				}
 				if (disposition === "queued") {
-					// 用户事件已公开、Turn 保持 active；输入由 watcher 在 native user entry
-					// 落盘后推进 durable/accepted。这里只确认 SDK 接单。
 					return { roomEventId: userEvent.id, turnId: active.id, status: appended.turn.status, replayed: false, persistence: "pending" };
 				}
 				await Promise.race([durableReached, Promise.resolve()]);
@@ -387,26 +462,36 @@ export class RoomMessageRouter {
 				return { roomEventId: userEvent.id, turnId: active.id, status: appended.turn.status, replayed: false, persistence: "durable" };
 			}
 			if (uniqueMentions.length > 1) {
-				const activeForFanout = await this.activeTurn(input.roomSessionId);
-				if (activeForFanout) throw new RoomMessageError("room_turn_active", `房间已有未终态公开回合：${activeForFanout.id}`);
-				return await this.sendFanout(input, events, uniqueMentions);
+				return await this.sendParallelFanout(input, events, uniqueMentions, hash);
 			}
-			const active = await this.activeTurn(input.roomSessionId);
+			// 单目标路由：按 (roomSessionId, agentId) 判定忙碌，允许跨成员并发执行。
+			const target = await this.resolveTarget(input.roomSessionId, input.mentions);
+			const binding = await this.deps.bindings.get(input.roomSessionId, target.agentId);
+			if (!binding) throw new RoomMessageError("participant_binding_required", `agent ${target.agentId} 没有 active binding`);
+
+			const active = await this.activeTurnForSession(input.roomSessionId, target.agentSessionId);
 			if (active) {
-				const requested = [...new Set(input.mentions)][0] ?? this.deps.managerAgentId;
-				const activeBinding = await this.deps.bindings.findActiveBySession(input.roomSessionId, active.agentSessionId);
-				if (!activeBinding) throw new RoomMessageError("participant_binding_required", "当前 ParticipantSession 没有 active binding");
-				if (requested !== activeBinding.agentId) {
-					throw new RoomMessageError("room_turn_active", `房间已有未终态公开回合：${active.id}`);
+				if (active.status === "unknown" || active.status === "reconciling") {
+					throw new RoomMessageError("room_turn_active", `@${target.agentId} 存在待对账回合：${active.id}，请先解除`);
 				}
 				const nativeFollowUp = this.deps.runner.supportsFollowUp
-					? await this.deps.runner.supportsFollowUp(activeBinding)
+					? await this.deps.runner.supportsFollowUp(binding)
 					: Boolean(this.deps.runner.followUp);
 				if (nativeFollowUp) {
 					throw new RoomMessageError("room_turn_active", "当前 Participant 支持 followUp；请使用 delivery=followUp");
 				}
 				const eventId = randomUUID();
-				const mentions = [activeBinding.agentId];
+				const mentions = [binding.agentId];
+				// 写前预算检查：非 Pi 忙碌排队也必须遵循零写入 422。
+				await this.buildContext({
+					roomSessionId: input.roomSessionId,
+					events,
+					...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
+					eventId, content, mentions,
+					...(input.attachments?.length ? { attachments: input.attachments } : {}),
+					targetAgentId: binding.agentId,
+					targetAgentSessionId: binding.agentSessionId,
+				});
 				const draft = {
 					id: eventId, kind: "message" as const, actor: { kind: "user" as const },
 					content, mentions,
@@ -415,7 +500,7 @@ export class RoomMessageRouter {
 				};
 				const reserved = await this.deps.operations.reserveMessage(input.roomSessionId, { key: input.operationId, requestHash: hash });
 				if (!reserved.created) throw new RoomMessageError("message_delivery_unconfirmed", "消息操作已存在但未确认 accepted");
-				const sourceIds = await this.knowledgeSourceIds(eventId, activeBinding, content, input.attachments);
+				const sourceIds = await this.knowledgeSourceIds(eventId, binding, content, input.attachments);
 				const userEvent = await this.deps.events.append(input.roomSessionId, sourceIds ? { ...draft, knowledgeSourceIds: sourceIds } : draft);
 				await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "user_event_appended", { roomEventId: userEvent.id });
 				this.deps.bus?.publish(input.roomSessionId, { type: "room_event", event: userEvent });
@@ -423,20 +508,17 @@ export class RoomMessageRouter {
 				await this.deps.turns.appendInput(input.roomSessionId, active.id, {
 					operationId: input.operationId,
 					sourceRoomEventId: userEvent.id,
-					...(activeBinding.lastRoomEntryId ? { contextFromAfterRoomEventId: activeBinding.lastRoomEntryId } : {}),
+					...(binding.lastRoomEntryId ? { contextFromAfterRoomEventId: binding.lastRoomEntryId } : {}),
 					contextThroughRoomEventId: userEvent.id,
 					inputHash: hashText(content),
 					delivery: "normal",
 					persistence: "pending",
 				});
 				await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "participant_bound", {
-					agentSessionId: activeBinding.agentSessionId, participantTurnId: active.id,
+					agentSessionId: binding.agentSessionId, participantTurnId: active.id,
 				});
 				return { roomEventId: userEvent.id, turnId: active.id, status: active.status, replayed: false, persistence: "pending" };
 			}
-			const target = await this.resolveTarget(input.roomSessionId, input.mentions);
-			const binding = await this.deps.bindings.get(input.roomSessionId, target.agentId);
-			if (!binding) throw new RoomMessageError("participant_binding_required", `agent ${target.agentId} 没有 active binding`);
 
 			const eventId = randomUUID();
 			const mentions = [...new Set(input.mentions)];
@@ -449,26 +531,15 @@ export class RoomMessageRouter {
 				...(input.attachments?.length ? { attachments: input.attachments } : {}),
 				createdAt: this.now(),
 			};
-			let context: BuiltRoomContext;
-			try {
-				context = buildRoomContext({
-					roomSessionId: input.roomSessionId,
-					events,
-					...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
-					current: {
-						eventId,
-						content,
-						mentions,
-						...(input.attachments?.length ? { attachments: input.attachments } : {}),
-						targetAgentName: this.deps.agentNames?.[target.agentId] ?? target.agentId,
-					},
-					maxChars: effectiveBudget(this.deps.budget),
-					...(this.deps.agentNames ? { agentNames: this.deps.agentNames } : {}),
-				});
-			} catch (error) {
-				if (error instanceof RoomContextTooLargeError) throw new RoomMessageError("context_too_large", error.message);
-				throw error;
-			}
+			const context = await this.buildContext({
+				roomSessionId: input.roomSessionId,
+				events,
+				...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
+				eventId, content, mentions,
+				...(input.attachments?.length ? { attachments: input.attachments } : {}),
+				targetAgentId: target.agentId,
+				targetAgentSessionId: binding.agentSessionId,
+			});
 
 			const reserved = await this.deps.operations.reserveMessage(input.roomSessionId, { key: input.operationId, requestHash: hash });
 			if (!reserved.created) throw new RoomMessageError("message_delivery_unconfirmed", "消息操作已存在但未确认 accepted");
@@ -543,31 +614,42 @@ export class RoomMessageRouter {
 			const pending = turn.inputs.filter((input) => input.persistence === "pending" && input.delivery === "normal");
 			if (!pending.length) return { terminal: false, finalContent };
 			for (const input of pending) {
+				const freshBinding = (await this.deps.bindings.get(roomSessionId, binding.agentId)) ?? binding;
 				const events = await this.deps.events.read(roomSessionId);
 				const source = events.find((event) => event.id === input.sourceRoomEventId);
 				if (!source) throw new Error(`排队输入的来源事件不存在: ${input.sourceRoomEventId}`);
 				let context: BuiltRoomContext;
 				try {
-					context = buildRoomContext({
+					context = await this.buildContext({
 						roomSessionId, events,
-						...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
-						current: {
-							eventId: source.id, content: source.content, mentions: [binding.agentId],
-							...(source.attachments?.length ? { attachments: source.attachments } : {}),
-							targetAgentName: this.deps.agentNames?.[binding.agentId] ?? binding.agentId,
-						},
-						maxChars: effectiveBudget(this.deps.budget),
-						...(this.deps.agentNames ? { agentNames: this.deps.agentNames } : {}),
+						...(freshBinding.lastRoomEntryId ? { after: freshBinding.lastRoomEntryId } : {}),
+						through: source.id,
+						allowNonTailCutoff: true,
+						eventId: source.id, content: source.content, mentions: [freshBinding.agentId],
+						...(source.attachments?.length ? { attachments: source.attachments } : {}),
+						targetAgentId: freshBinding.agentId,
+						targetAgentSessionId: freshBinding.agentSessionId,
 					});
 				} catch (error) {
 					const reason = error instanceof Error ? error.message : String(error);
 					const failed = await this.deps.turnService.fail(roomSessionId, turnId, reason);
-					await this.deps.turnService.project(roomSessionId, failed.id);
+					const projection = await this.deps.turnService.project(roomSessionId, failed.id);
+					if (projection.event) {
+						this.deps.bus?.publish(roomSessionId, { type: "room_event", event: projection.event });
+						await this.recordActivity(roomSessionId, projection.event);
+					}
+					this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(projection.turn) });
 					return { terminal: true };
 				}
 				const result = await this.deps.runner.run({
-					roomSessionId, turn: { ...turn, operationId: input.operationId }, binding,
+					roomSessionId, turn: { ...turn, operationId: input.operationId }, binding: freshBinding,
 					prompt: context.text, context,
+					onExecutionStarted: async (execution, delegationIds) => {
+						await this.deps.turns.update(roomSessionId, turnId, {
+							execution,
+							...(delegationIds?.length ? { delegationIds } : {}),
+						});
+					},
 					markInputDurable: async (agentUserEntryId?: string) => {
 						await this.deps.turnService.markInputDurable(roomSessionId, turnId, input.operationId, agentUserEntryId);
 						await this.deps.operations.advanceMessage(roomSessionId, input.operationId, "participant_input_durable");
@@ -582,7 +664,12 @@ export class RoomMessageRouter {
 				}
 				if (result.status !== "completed") {
 					const failed = await this.deps.turnService.fail(roomSessionId, turnId, result.terminalReason ?? "排队输入执行失败", result.finalContent);
-					await this.deps.turnService.project(roomSessionId, failed.id);
+					const projection = await this.deps.turnService.project(roomSessionId, failed.id);
+					if (projection.event) {
+						this.deps.bus?.publish(roomSessionId, { type: "room_event", event: projection.event });
+						await this.recordActivity(roomSessionId, projection.event);
+					}
+					this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(projection.turn) });
 					return { terminal: true };
 				}
 				const refreshed = await this.deps.turns.get(roomSessionId, turnId);
@@ -595,202 +682,177 @@ export class RoomMessageRouter {
 		}
 	}
 
-	/** 多 @：一个用户事件，按 mentions 顺序为每个 Participant 建独立 Turn 执行。 */
-	private async sendFanout(input: SendRoomMessageInput, events: RoomEvent[], mentions: string[]): Promise<SendRoomMessageResult> {
+	/**
+	 * 多 @ 并行扇出（方案 §4.3）：
+	 * - 写 1 条用户 RoomEvent（含完整 mentions），所有目标共享同一 cutoff；
+	 * - 每个目标独立建 Turn 并行执行，落定终稿按单写者顺序 append；
+	 * - 失败隔离：任一成员 abort/fail 仅收敛其自身 Turn，绝不影响其他成员落定。
+	 */
+	private async sendParallelFanout(
+		input: SendRoomMessageInput,
+		events: RoomEvent[],
+		mentions: string[],
+		hash: string,
+	): Promise<SendRoomMessageResult> {
 		const content = input.content.trim();
 		const targets = await this.resolveTargets(input.roomSessionId, mentions);
-		const first = targets[0]!;
-		const binding = await this.deps.bindings.get(input.roomSessionId, first.agentId);
-		if (!binding) throw new RoomMessageError("participant_binding_required", `agent ${first.agentId} 没有 active binding`);
+		const resolved: Array<{ target: RoomParticipantTarget; binding: ParticipantBinding; context: BuiltRoomContext }> = [];
 		const eventId = randomUUID();
+
+		// 1. 写前校验：所有目标无活动回合且均满足硬预算（任一失败则公共历史零写入）。
+		for (const target of targets) {
+			const binding = await this.deps.bindings.get(input.roomSessionId, target.agentId);
+			if (!binding) throw new RoomMessageError("participant_binding_required", `agent ${target.agentId} 没有 active binding`);
+			const busy = await this.activeTurnForSession(input.roomSessionId, target.agentSessionId);
+			if (busy) throw new RoomMessageError("room_turn_active", `@${target.agentId} 已有进行中的公开回合：${busy.id}`);
+			const context = await this.buildContext({
+				roomSessionId: input.roomSessionId,
+				events,
+				...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
+				eventId, content, mentions,
+				...(input.attachments?.length ? { attachments: input.attachments } : {}),
+				targetAgentId: target.agentId,
+				targetAgentSessionId: binding.agentSessionId,
+			});
+			resolved.push({ target, binding, context });
+		}
+
+		// 2. 预留操作账本 + 写唯一用户 RoomEvent。
+		const reserved = await this.deps.operations.reserveMessage(input.roomSessionId, { key: input.operationId, requestHash: hash });
+		if (!reserved.created) throw new RoomMessageError("message_delivery_unconfirmed", "消息操作已存在但未确认 accepted");
+		const primaryBinding = resolved[0]!.binding;
 		const draft = {
-			id: eventId, kind: "message" as const, actor: { kind: "user" as const },
-			content, mentions,
+			id: eventId,
+			kind: "message" as const,
+			actor: { kind: "user" as const },
+			content,
+			mentions,
 			...(input.attachments?.length ? { attachments: input.attachments } : {}),
 			createdAt: this.now(),
 		};
-		let context: BuiltRoomContext;
-		try {
-			context = buildRoomContext({
-				roomSessionId: input.roomSessionId, events,
-				...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
-				current: {
-					eventId, content, mentions,
-					...(input.attachments?.length ? { attachments: input.attachments } : {}),
-					targetAgentName: this.deps.agentNames?.[first.agentId] ?? first.agentId,
-				},
-				maxChars: effectiveBudget(this.deps.budget),
-				...(this.deps.agentNames ? { agentNames: this.deps.agentNames } : {}),
-			});
-		} catch (error) {
-			if (error instanceof RoomContextTooLargeError) throw new RoomMessageError("context_too_large", error.message);
-			throw error;
-		}
-		if (this.deps.fanouts) {
-			try {
-				await this.deps.fanouts.put({
-					operationId: input.operationId, roomSessionId: input.roomSessionId, sourceEventId: eventId,
-					targetAgentIds: targets.map((item) => item.agentId), nextIndex: 1, createdAt: this.now(),
-				});
-			} catch (error) {
-				throw new RoomMessageError("message_delivery_unconfirmed", `fanout 计划无法持久化: ${error instanceof Error ? error.message : String(error)}`);
-			}
-		}
-		let userEvent;
-		try {
-			const reserved = await this.deps.operations.reserveMessage(input.roomSessionId, { key: input.operationId, requestHash: requestHash({ ...input, content }, content) });
-			if (!reserved.created) throw new RoomMessageError("message_delivery_unconfirmed", "消息操作已存在但未确认 accepted");
-			const sourceIds = await this.knowledgeSourceIds(eventId, binding, content, input.attachments);
-			userEvent = await this.deps.events.append(input.roomSessionId, sourceIds ? { ...draft, knowledgeSourceIds: sourceIds } : draft);
-		} catch (error) {
-			await this.deps.fanouts?.remove(input.roomSessionId, input.operationId).catch(() => undefined);
-			throw error;
-		}
+		const sourceIds = await this.knowledgeSourceIds(eventId, primaryBinding, content, input.attachments);
+		const userEvent = await this.deps.events.append(input.roomSessionId, sourceIds ? { ...draft, knowledgeSourceIds: sourceIds } : draft);
 		await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "user_event_appended", { roomEventId: userEvent.id });
 		this.deps.bus?.publish(input.roomSessionId, { type: "room_event", event: userEvent });
 		await this.recordActivity(input.roomSessionId, userEvent, false);
-		const begun = await this.deps.turnService.begin({
-			roomSessionId: input.roomSessionId, agentId: first.agentId, agentSessionId: first.agentSessionId,
-			sourceRoomEventId: userEvent.id, operationId: input.operationId, inputHash: hashText(context.text),
-			...(binding.lastRoomEntryId ? { contextFromAfterRoomEventId: binding.lastRoomEntryId } : {}),
-		});
-		const turn = await this.deps.turnService.start(input.roomSessionId, begun.turn.id);
-		this.deps.bus?.publish(input.roomSessionId, { type: "participant_turn", turn: publicTurn(turn) });
+
+		// 3. 两阶段派发：先全部完成 begin+start 与操作绑定，再并发启动 execute（避免中途异常产生孤儿执行）。
+		interface PreparedTarget {
+			target: RoomParticipantTarget;
+			binding: ParticipantBinding;
+			context: BuiltRoomContext;
+			turnOpId: string;
+			turn: ParticipantTurn;
+		}
+		const prepared: PreparedTarget[] = [];
+		for (let index = 0; index < resolved.length; index += 1) {
+			const { target, binding, context } = resolved[index]!;
+			const turnOpId = index === 0 ? input.operationId : `${input.operationId}::${target.agentId}`;
+			const begun = await this.deps.turnService.begin({
+				roomSessionId: input.roomSessionId,
+				agentId: target.agentId,
+				agentSessionId: target.agentSessionId,
+				sourceRoomEventId: userEvent.id,
+				operationId: turnOpId,
+				inputHash: hashText(context.text),
+				...(binding.lastRoomEntryId ? { contextFromAfterRoomEventId: binding.lastRoomEntryId } : {}),
+			});
+			const turn = await this.deps.turnService.start(input.roomSessionId, begun.turn.id);
+			prepared.push({ target, binding, context, turnOpId, turn });
+		}
+		const firstPrepared = prepared[0]!;
 		await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "participant_bound", {
-			agentSessionId: first.agentSessionId, participantTurnId: turn.id,
+			agentSessionId: firstPrepared.target.agentSessionId,
+			participantTurnId: firstPrepared.turn.id,
 		});
-		this.fanouts.set(input.operationId, { roomSessionId: input.roomSessionId, sourceEventId: userEvent.id, operationId: input.operationId, targets, nextIndex: 1 });
-		this.turnFanout.set(turn.id, input.operationId);
-		let durableMarked = false;
-		let resolveDurable!: () => void;
-		const durableReached = new Promise<void>((resolve) => { resolveDurable = resolve; });
-		const markInputDurable = async (agentUserEntryId?: string) => {
-			if (durableMarked) return;
-			await this.deps.turnService.markInputDurable(input.roomSessionId, turn.id, input.operationId, agentUserEntryId);
-			await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "participant_input_durable");
-			durableMarked = true;
-			resolveDurable();
-		};
-		const execution = this.execute(input.roomSessionId, turn.id, {
-			roomSessionId: input.roomSessionId, turn, binding, prompt: context.text, context, markInputDurable,
+		for (const item of prepared) {
+			this.deps.bus?.publish(input.roomSessionId, { type: "participant_turn", turn: publicTurn(item.turn) });
+		}
+
+		interface LaunchedTarget {
+			target: RoomParticipantTarget;
+			turn: ParticipantTurn;
+			durableMarked: boolean;
+			ready: Promise<void>;
+		}
+		const launched: LaunchedTarget[] = prepared.map(({ target, binding, context, turnOpId, turn }) => {
+			let resolveDurable!: () => void;
+			const durableReached = new Promise<void>((resolve) => { resolveDurable = resolve; });
+			const entry: LaunchedTarget = {
+				target,
+				turn,
+				durableMarked: false,
+				ready: Promise.resolve(),
+			};
+			const markInputDurable = async (agentUserEntryId?: string) => {
+				if (entry.durableMarked) return;
+				await this.deps.turnService.markInputDurable(input.roomSessionId, turn.id, turnOpId, agentUserEntryId);
+				entry.durableMarked = true;
+				resolveDurable();
+			};
+			const execution = this.execute(input.roomSessionId, turn.id, {
+				roomSessionId: input.roomSessionId,
+				turn,
+				binding,
+				prompt: context.text,
+				context,
+				markInputDurable,
+			});
+			entry.ready = Promise.race([durableReached, execution.then(() => undefined, () => undefined)]);
+			return entry;
 		});
-		await Promise.race([durableReached, execution.then(() => undefined, () => undefined)]);
-		if (!durableMarked) throw new RoomMessageError("message_delivery_unconfirmed", "组合输入未确认落盘；消息已公开，请刷新时间线核对");
+
+		await Promise.all(launched.map((item) => item.ready));
+		const durableList = launched.filter((item) => item.durableMarked);
+		if (!durableList.length) {
+			throw new RoomMessageError("message_delivery_unconfirmed", "组合输入未确认落盘；消息已公开，请刷新时间线核对");
+		}
+		const anchor = durableList[0]!;
+		await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "participant_input_durable", {
+			agentSessionId: anchor.target.agentSessionId,
+			participantTurnId: anchor.turn.id,
+		});
 		await this.deps.operations.advanceMessage(input.roomSessionId, input.operationId, "accepted");
-		return { roomEventId: userEvent.id, turnId: turn.id, status: turn.status, replayed: false };
-	}
-
-	private async fanoutRemaining(plan: { roomSessionId: string; operationId: string; sourceEventId: string; targets: RoomParticipantTarget[]; nextIndex: number }, reason: string): Promise<boolean> {
-		let complete = true;
-		for (const target of plan.targets.slice(plan.nextIndex)) {
-			try {
-				const event = await this.deps.events.appendIdempotent(plan.roomSessionId, {
-					id: `fanout-skip:${plan.operationId}:${target.agentId}`, kind: "terminal", actor: { kind: "system" },
-					content: `已跳过 @${target.agentId}：${reason}`, mentions: [target.agentId], createdAt: this.now(),
-				});
-				this.deps.bus?.publish(plan.roomSessionId, { type: "room_event", event: event.event });
-				await this.recordActivity(plan.roomSessionId, event.event);
-			} catch {
-				complete = false;
-				break;
-			}
-		}
-		if (!complete) return false;
-		this.fanouts.delete(plan.operationId);
-		await this.deps.fanouts?.remove(plan.roomSessionId, plan.operationId).catch(() => undefined);
-		return true;
-	}
-
-	private async skipFanout(turnId: string, reason: string): Promise<void> {
-		const operationId = this.turnFanout.get(turnId);
-		if (!operationId) return;
-		const plan = this.fanouts.get(operationId);
-		if (!plan) { this.turnFanout.delete(turnId); return; }
-		if (await this.fanoutRemaining(plan, reason)) this.turnFanout.delete(turnId);
-	}
-
-	/** abort/close-unknown 等 execute 之外收敛 Turn 时关闭 fanout。 */
-	async closeFanout(turnId: string, reason: string): Promise<void> {
-		await this.skipFanout(turnId, reason);
-	}
-
-	private async continueFanout(turnId: string): Promise<void> {
-		const operationId = this.turnFanout.get(turnId);
-		if (!operationId) return;
-		this.turnFanout.delete(turnId);
-		const plan = this.fanouts.get(operationId);
-		if (!plan) return;
-		const target = plan.targets[plan.nextIndex];
-		if (!target) {
-			this.fanouts.delete(operationId);
-			await this.deps.fanouts?.remove(plan.roomSessionId, operationId).catch(() => undefined);
-			return;
-		}
-		await withRoomAdmissionLock(plan.roomSessionId, async () => {
-			const active = await this.activeTurn(plan.roomSessionId);
-			if (active) { await this.fanoutRemaining(plan, "房间已有其他活动回合"); return; }
-			const binding = await this.deps.bindings.get(plan.roomSessionId, target.agentId);
-			if (!binding) { await this.fanoutRemaining(plan, "目标 Participant 无可用 binding"); return; }
-			const events = await this.deps.events.read(plan.roomSessionId);
-			const source = events.find((event) => event.id === plan.sourceEventId);
-			if (!source) { await this.fanoutRemaining(plan, "来源事件不存在"); return; }
-			let context: BuiltRoomContext;
-			try {
-				context = buildRoomContext({
-					roomSessionId: plan.roomSessionId, events,
-					...(binding.lastRoomEntryId ? { after: binding.lastRoomEntryId } : {}),
-					current: {
-						eventId: source.id, content: source.content, mentions: source.mentions,
-						...(source.attachments?.length ? { attachments: source.attachments } : {}),
-						targetAgentName: this.deps.agentNames?.[target.agentId] ?? target.agentId,
-					},
-					maxChars: effectiveBudget(this.deps.budget),
-					...(this.deps.agentNames ? { agentNames: this.deps.agentNames } : {}),
-				});
-			} catch {
-				await this.fanoutRemaining(plan, "剩余上下文超预算");
-				return;
-			}
-			const internalOperationId = `${operationId}::${plan.nextIndex + 1}`;
-			let turn: ParticipantTurn;
-			try {
-				const begun = await this.deps.turnService.begin({
-					roomSessionId: plan.roomSessionId, agentId: target.agentId, agentSessionId: target.agentSessionId,
-					sourceRoomEventId: source.id, operationId: internalOperationId, inputHash: hashText(context.text),
-					...(binding.lastRoomEntryId ? { contextFromAfterRoomEventId: binding.lastRoomEntryId } : {}),
-				});
-				turn = await this.deps.turnService.start(plan.roomSessionId, begun.turn.id);
-			} catch {
-				await this.fanoutRemaining(plan, "无法启动下一个 Participant");
-				return;
-			}
-			this.deps.bus?.publish(plan.roomSessionId, { type: "participant_turn", turn: publicTurn(turn) });
-			this.turnFanout.set(turn.id, operationId);
-			const nextIndex = plan.nextIndex + 1;
-			plan.nextIndex = nextIndex;
-			await this.deps.fanouts?.advance(plan.roomSessionId, operationId, nextIndex).catch(() => undefined);
-			void this.execute(plan.roomSessionId, turn.id, {
-				roomSessionId: plan.roomSessionId, turn, binding, prompt: context.text, context,
-				markInputDurable: async (agentUserEntryId?: string) => {
-					await this.deps.turnService.markInputDurable(plan.roomSessionId, turn.id, internalOperationId, agentUserEntryId);
-				},
-			}).catch(() => undefined);
-		});
+		return {
+			roomEventId: userEvent.id,
+			turnId: anchor.turn.id,
+			turnIds: durableList.map((item) => item.turn.id),
+			status: anchor.turn.status,
+			replayed: false,
+		};
 	}
 
 	private execute(roomSessionId: string, turnId: string, runnerInput: RoomParticipantRunnerInput): Promise<void> {
 		const key = this.executionKey(roomSessionId, turnId);
+		const startedAtMs = Date.now();
+		const controller = new AbortController();
+		this.abortControllers.set(key, controller);
+		const wiredInput: RoomParticipantRunnerInput = {
+			...runnerInput,
+			signal: runnerInput.signal ?? controller.signal,
+			onExecutionStarted: async (execution, delegationIds) => {
+				await this.deps.turns.update(roomSessionId, turnId, {
+					execution,
+					...(delegationIds?.length ? { delegationIds } : {}),
+				});
+			},
+		};
 		const run: Promise<void> = (async () => {
 			let result: RoomParticipantRunnerResult;
 			try {
-				result = await this.deps.runner.run(runnerInput);
+				result = await this.deps.runner.run(wiredInput);
 			} catch (error) {
 				// 输入已 durable 时无法证明远端没有执行；按 unknown 交人工对账。
 				const unknown = await this.deps.turnService.markUnknown(roomSessionId, turnId, error instanceof Error ? error.message : String(error));
 				this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(unknown) });
-				await this.skipFanout(turnId, "目标执行异常");
 				return;
 			}
+			const finishMeta: TurnFinishMeta = {
+				...(result.fromEntryId ? { fromEntryId: result.fromEntryId } : {}),
+				...(result.toEntryId ? { toEntryId: result.toEntryId } : {}),
+				durationMs: result.durationMs ?? Math.max(0, Date.now() - startedAtMs),
+				...(result.toolSummary ? { toolSummary: result.toolSummary } : {}),
+			};
 			if (result.execution || result.delegationIds?.length) {
 				await this.deps.turns.update(roomSessionId, turnId, {
 					...(result.execution ? { execution: result.execution } : {}),
@@ -800,13 +862,11 @@ export class RoomMessageRouter {
 			if (result.status === "waiting_input") {
 				const updated = await this.deps.turns.update(roomSessionId, turnId, { status: "waiting_input" });
 				this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(updated) });
-				await this.skipFanout(turnId, "目标等待输入/审批");
 				return;
 			}
 			if (result.status === "unknown") {
 				const updated = await this.deps.turnService.markUnknown(roomSessionId, turnId, result.terminalReason ?? "执行结果不确定");
 				this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(updated) });
-				void this.skipFanout(turnId, "前序 Participant 未完成");
 				return;
 			}
 			if (result.status === "reconciling") {
@@ -819,19 +879,14 @@ export class RoomMessageRouter {
 				try {
 					drained = await this.drainQueuedNormalInputs(roomSessionId, turnId, runnerInput.binding);
 				} catch (error) {
-					const failed = await this.deps.turnService.fail(roomSessionId, turnId, error instanceof Error ? error.message : String(error));
+					const failed = await this.deps.turnService.fail(roomSessionId, turnId, error instanceof Error ? error.message : String(error), undefined, finishMeta);
 					const projection = await this.deps.turnService.project(roomSessionId, failed.id);
 					if (projection.event) this.deps.bus?.publish(roomSessionId, { type: "room_event", event: projection.event });
 					this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(projection.turn) });
-					await this.skipFanout(turnId, "排队输入执行失败");
 					return;
 				}
-				if (drained.terminal) {
-					await this.skipFanout(turnId, "排队输入执行失败");
-					return;
-				}
+				if (drained.terminal) return;
 				const finalContent = drained.finalContent ?? result.finalContent;
-				// 等待排队输入不能持有房间准入锁：否则长 delegation 期间所有发送都被挂起。
 				while (true) {
 					const ready = await this.waitForDurableInputs(roomSessionId, turnId);
 					if (!ready) {
@@ -843,28 +898,26 @@ export class RoomMessageRouter {
 						const latest = await this.deps.turns.get(roomSessionId, turnId);
 						if (!latest || !["admitted", "running", "waiting_input", "reconciling"].includes(latest.status)) return true;
 						if (latest.inputs.some((input) => input.persistence !== "durable")) return false;
-						const completed = await this.deps.turnService.complete(roomSessionId, turnId, finalContent!);
+						const completed = await this.deps.turnService.complete(roomSessionId, turnId, finalContent!, finishMeta);
 						const projection = await this.deps.turnService.project(roomSessionId, completed.id);
 						if (projection.event) {
 							this.deps.bus?.publish(roomSessionId, { type: "room_event", event: projection.event });
 							await this.recordActivity(roomSessionId, projection.event);
 						}
 						this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(projection.turn) });
-						void this.continueFanout(turnId);
 						return true;
 					});
 					if (finished) return;
 				}
 			}
 			if (result.status === "cancelled") {
-				const cancelled = await this.deps.turnService.cancel(roomSessionId, turnId, result.terminalReason ?? "用户取消", result.finalContent);
+				const cancelled = await this.deps.turnService.cancel(roomSessionId, turnId, result.terminalReason ?? "用户取消", result.finalContent, finishMeta);
 				const projection = await this.deps.turnService.project(roomSessionId, cancelled.id);
 				if (projection.event) {
 					this.deps.bus?.publish(roomSessionId, { type: "room_event", event: projection.event });
 					await this.recordActivity(roomSessionId, projection.event);
 				}
 				this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(projection.turn) });
-				void this.skipFanout(turnId, "前序 Participant 未完成");
 				return;
 			}
 			const failed = await this.deps.turnService.fail(
@@ -872,6 +925,7 @@ export class RoomMessageRouter {
 				turnId,
 				result.terminalReason ?? (result.status === "completed" ? "模型没有返回可发布的最终文本" : "执行失败"),
 				result.finalContent,
+				finishMeta,
 			);
 			const projection = await this.deps.turnService.project(roomSessionId, failed.id);
 			if (projection.event) {
@@ -879,9 +933,9 @@ export class RoomMessageRouter {
 				await this.recordActivity(roomSessionId, projection.event);
 			}
 			this.deps.bus?.publish(roomSessionId, { type: "participant_turn", turn: publicTurn(projection.turn) });
-			void this.skipFanout(turnId, "前序 Participant 未完成");
 		})().finally(() => {
 			if (this.executions.get(key) === run) this.executions.delete(key);
+			if (this.abortControllers.get(key) === controller) this.abortControllers.delete(key);
 		});
 		this.executions.set(key, run);
 		void run.catch(() => undefined);
@@ -898,17 +952,17 @@ export class RoomMessageRouter {
 	async closeUnknown(roomSessionId: string, turnId: string, reason: string): Promise<ProjectionResult> {
 		const closed = await this.deps.turnService.closeUnknown(roomSessionId, turnId, reason);
 		if (closed.projection.event) await this.recordActivity(roomSessionId, closed.projection.event);
-		await this.skipFanout(turnId, "目标被用户解除");
 		return closed.projection;
 	}
 
-	/** 最小房间时间线：公共事件 + 回合；不含任何私有执行记录。 */
-	async timeline(roomSessionId: string): Promise<{ events: RoomEvent[]; turns: ParticipantTurn[]; activeTurn?: ParticipantTurn }> {
+	/** 最小房间时间线：公共事件 + 回合 + 全部活动回合；不含任何私有执行记录。 */
+	async timeline(roomSessionId: string): Promise<{ events: RoomEvent[]; turns: ParticipantTurn[]; activeTurn?: ParticipantTurn; activeTurns: ParticipantTurn[] }> {
 		const [events, turns] = await Promise.all([
 			this.deps.events.read(roomSessionId),
 			this.deps.turns.list(roomSessionId),
 		]);
-		const activeTurn = turns.find((turn) => ACTIVE_STATUSES.has(turn.status));
-		return { events, turns, ...(activeTurn ? { activeTurn } : {}) };
+		const activeTurns = turns.filter((turn) => ACTIVE_STATUSES.has(turn.status));
+		const activeTurn = activeTurns[0];
+		return { events, turns, activeTurns, ...(activeTurn ? { activeTurn } : {}) };
 	}
 }

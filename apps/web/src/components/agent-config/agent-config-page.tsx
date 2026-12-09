@@ -25,7 +25,9 @@ import {
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { AgentDeleteDialog, AgentDisableConflictDialog } from "@/components/agents/agent-action-dialogs";
 import { Textarea } from "@/components/ui/textarea";
 import {
 	DropdownMenu,
@@ -661,59 +663,39 @@ export function AgentConfigPage({ name }: { name: string }) {
 			</Dialog>
 
 			{/* 未保存离开确认 */}
-			<Dialog open={leaveConfirm} onOpenChange={setLeaveConfirm}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>放弃未保存的更改？</DialogTitle>
-						<DialogDescription>草稿有未保存的修改，返回列表将丢失这些更改。</DialogDescription>
-					</DialogHeader>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setLeaveConfirm(false)}>
-							继续编辑
-						</Button>
-						<Button type="button" variant="destructive" onClick={() => router.push("/agents")}>
-							放弃并返回
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<ConfirmDialog
+				open={leaveConfirm}
+				onOpenChange={setLeaveConfirm}
+				title="放弃未保存的更改？"
+				description="草稿有未保存的修改，返回列表将丢失这些更改。"
+				cancelLabel="继续编辑"
+				confirmLabel="放弃并返回"
+				confirmVariant="destructive"
+				onConfirm={() => router.push("/agents")}
+			/>
 
-			<Dialog open={enableConflict !== null} onOpenChange={(open) => { if (!open && !toggling) setEnableConflict(null); }}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>停用「{agentDisplayName(agent)}」</DialogTitle>
-						<DialogDescription>{enableConflict?.message}</DialogDescription>
-					</DialogHeader>
-					{enableConflict && enableConflict.runs.length > 0 ? (
-						<div className="flex flex-col gap-1">
-							<span className="text-sm text-muted-foreground">进行中 / 等待审批的 Run：</span>
-							{enableConflict.runs.map((run) => <div key={run.delegationId} className="font-mono text-xs text-muted-foreground">{run.delegationId} · {run.executionState} · 窗口 {run.windowId}</div>)}
-						</div>
-					) : null}
-					<DialogFooter>
-						<Button type="button" variant="ghost" disabled={toggling} onClick={() => setEnableConflict(null)}>继续保留</Button>
-						<Button type="button" variant="outline" disabled={toggling} onClick={() => void handleToggleEnabled(false, "keep")}>保留 Run 并停用</Button>
-						<Button type="button" variant="destructive" disabled={toggling} onClick={() => void handleToggleEnabled(false, "cancel")}>取消 Run 并停用</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<AgentDisableConflictDialog
+				open={enableConflict !== null}
+				onOpenChange={(open) => { if (!open) setEnableConflict(null); }}
+				title={`停用「${agentDisplayName(agent)}」`}
+				message={enableConflict?.message ?? ""}
+				runs={enableConflict?.runs ?? []}
+				busy={toggling}
+				cancelLabel="继续保留"
+				onResolve={(policy) => void handleToggleEnabled(false, policy)}
+			/>
 
-			<Dialog open={deleteConfirm} onOpenChange={(open) => { if (!open && !deleting) setDeleteConfirm(false); }}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>删除智能体</DialogTitle>
-						<DialogDescription>删除「{agentDisplayName(agent)}」的配置？现有会话保留历史信息，删除后无法恢复此 Agent。</DialogDescription>
-					</DialogHeader>
-					{agent.enabled !== false ? <p className="text-sm text-muted-foreground">请先停用此 Agent，处理进行中的 Run，再删除。</p> : null}
-					{dirty ? <p className="text-sm text-muted-foreground">当前草稿有未保存的修改；删除后这些修改会丢失。</p> : null}
-					{deleteError ? <p role="alert" className="text-sm text-destructive">{deleteError}</p> : null}
-					{deleteRuns.length > 0 ? <div className="flex flex-col gap-1 text-xs text-muted-foreground">{deleteRuns.map((run) => <div key={run.delegationId} className="font-mono">{run.delegationId} · {run.executionState} · 窗口 {run.windowId}</div>)}</div> : null}
-					<DialogFooter>
-						<Button type="button" variant="ghost" disabled={deleting} onClick={() => setDeleteConfirm(false)}>取消</Button>
-						<Button type="button" variant="destructive" disabled={deleting || agent.enabled !== false} onClick={() => void handleDelete()}>{deleting ? <LoaderIcon className="size-4 animate-spin" /> : null}{deleteRuns.length > 0 ? "重新检查并删除" : "删除"}</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<AgentDeleteDialog
+				open={deleteConfirm}
+				onOpenChange={setDeleteConfirm}
+				displayName={agentDisplayName(agent)}
+				enabled={agent.enabled !== false}
+				dirty={dirty}
+				error={deleteError}
+				runs={deleteRuns}
+				deleting={deleting}
+				onConfirm={() => void handleDelete()}
+			/>
 		</div>
 	);
 }

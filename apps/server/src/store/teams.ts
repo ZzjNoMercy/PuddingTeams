@@ -1,12 +1,13 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, open, readFile, realpath, writeFile, rename, unlink } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { CredentialsStore } from "./credentials.js";
-import { spawnWorker } from "../agent-runtime/transport/spawn.js";
+import { spawnWorker } from "@puddingteams/pwcp/spawn";
 import { ensureHandoffGuidance } from "../agent-runtime/handoff.js";
 import type { AgentCapabilityBinding, AgentConnectorBinding } from "../agent-runtime/extensions.js";
 import { WorkspaceStore, type WorkspaceTrust } from "./workspaces.js";
+import { SerialQueue, SHA256_HEX, writeAtomicJson } from "./atomic-json.js";
 import {
 	parseWindowsFileV4,
 	type ParticipantSessionRefV4,
@@ -14,61 +15,14 @@ import {
 } from "./windows-v4.js";
 import type { ManagerCodeSearchProvider, WorkerCodeSearchOverride } from "../pi-bridge/code-search.js";
 
-export class AgentRemovalRequiresDisabledError extends Error {
-	constructor(name: string) {
-		super(`agent「${name}」仍处于启用状态；请先停用，再删除`);
-		this.name = "AgentRemovalRequiresDisabledError";
-	}
-}
-
-export class WindowSessionCleanupError extends Error {
-	constructor(readonly sessionId: string, writeError: unknown, cleanupError: unknown) {
-		super("房间写入失败，且新 Session 清理失败；请重启服务后核对会话", { cause: new AggregateError([writeError, cleanupError]) });
-		this.name = "WindowSessionCleanupError";
-	}
-}
-
-export class RoomCreationOperationConflictError extends Error {
-	constructor() {
-		super("同一 Idempotency-Key 已用于不同的群聊创建请求");
-		this.name = "RoomCreationOperationConflictError";
-	}
-}
-
-export class RoomCreationOperationGoneError extends Error {
-	constructor() {
-		super("此操作创建的群聊已删除；请核对房间列表，重新发起需使用新的操作键");
-		this.name = "RoomCreationOperationGoneError";
-	}
-}
-
-export class RoomWorkerUnavailableError extends Error {
-	constructor(member: string) {
-		super(`worker not found: ${member}`);
-		this.name = "RoomWorkerUnavailableError";
-	}
-}
-
-export class RoomWorkspaceUnavailableError extends Error {
-	constructor(error: unknown) {
-		super(error instanceof Error ? error.message : String(error), { cause: error });
-		this.name = "RoomWorkspaceUnavailableError";
-	}
-}
-
-export class RoomSourceUnavailableError extends Error {
-	constructor() {
-		super("来源房间已删除；请回到对话列表重新选择");
-		this.name = "RoomSourceUnavailableError";
-	}
-}
-
-export class RoomSourceChangedError extends Error {
-	constructor() {
-		super("来源房间配置已变化；请刷新房间后重新发起");
-		this.name = "RoomSourceChangedError";
-	}
-}
+export class AgentRemovalRequiresDisabledError extends Error { constructor(name: string) { super(`agent「${name}」仍处于启用状态；请先停用，再删除`); this.name = "AgentRemovalRequiresDisabledError"; } }
+export class WindowSessionCleanupError extends Error { constructor(readonly sessionId: string, writeError: unknown, cleanupError: unknown) { super("房间写入失败，且新 Session 清理失败；请重启服务后核对会话", { cause: new AggregateError([writeError, cleanupError]) }); this.name = "WindowSessionCleanupError"; } }
+export class RoomCreationOperationConflictError extends Error { constructor() { super("同一 Idempotency-Key 已用于不同的群聊创建请求"); this.name = "RoomCreationOperationConflictError"; } }
+export class RoomCreationOperationGoneError extends Error { constructor() { super("此操作创建的群聊已删除；请核对房间列表，重新发起需使用新的操作键"); this.name = "RoomCreationOperationGoneError"; } }
+export class RoomWorkerUnavailableError extends Error { constructor(member: string) { super(`worker not found: ${member}`); this.name = "RoomWorkerUnavailableError"; } }
+export class RoomWorkspaceUnavailableError extends Error { constructor(error: unknown) { super(error instanceof Error ? error.message : String(error), { cause: error }); this.name = "RoomWorkspaceUnavailableError"; } }
+export class RoomSourceUnavailableError extends Error { constructor() { super("来源房间已删除；请回到对话列表重新选择"); this.name = "RoomSourceUnavailableError"; } }
+export class RoomSourceChangedError extends Error { constructor() { super("来源房间配置已变化；请刷新房间后重新发起"); this.name = "RoomSourceChangedError"; } }
 
 /** A group narrows delegation, independently of the Manager's own tools/MCP. */
 export function eligibleWorkers(agents: AgentConfig[], context?: { type: WindowType; members: string[] }): AgentConfig[] {
@@ -487,7 +441,7 @@ export class TeamsStore {
 	private readonly windowsFile: string;
 	private readonly roomCreationJournalFile: string;
 	/** Serializes all registry/window mutations in this process. */
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	/** One-process Agent admission/disable boundary; held only until a Run is durably created. */
 	private readonly agentRunAdmission = new Map<string, Promise<void>>();
 	/** Agent/Extension/MCP 目录跨文件对账失败时，阻断新接单直到恢复。 */
@@ -560,7 +514,7 @@ export class TeamsStore {
 	constructor(
 		private readonly dirs: TeamsStoreDirs,
 		private readonly cwd: string,
-		private readonly defaultTimeoutMs = 900_000,
+		_defaultTimeoutMs = 900_000,
 		private readonly credentials?: CredentialsStore,
 	) {
 		this.agentsFile = path.join(dirs.state, "agents.json");
@@ -619,58 +573,31 @@ export class TeamsStore {
 		} catch (error) {
 			throw new Error(`windows.json invalid: ${error instanceof Error ? error.message : String(error)}`);
 		}
+		if (windows.retiredCreationOperations !== undefined && (!recordValue(windows.retiredCreationOperations) ||
+			Object.entries(windows.retiredCreationOperations).some(([key, hash]) => !key || typeof hash !== "string" || !SHA256_HEX.test(hash)))) {
+			throw new Error("windows.json has invalid retired creation operations");
+		}
 		const sessionOwners = new Map<string, string>();
 		const directIdentities = new Map<string, string>();
 		const creationOperations = new Set<string>();
-		if (windows.retiredCreationOperations !== undefined && (!recordValue(windows.retiredCreationOperations) ||
-			Object.entries(windows.retiredCreationOperations).some(([key, hash]) => !key || typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)))) {
-			throw new Error("windows.json has invalid retired creation operations");
-		}
 		for (const window of Object.values(windows.windows)) {
 			if (Object.hasOwn(window, "activeWorkerView")) throw new Error("windows.json contains a removed execution view pointer");
-			const group = window.type === "group";
-			if (
-				(window.workspaceId !== undefined && (typeof window.workspaceId !== "string" || !window.workspaceId)) ||
-				typeof window.cwdSnapshot !== "string" ||
-				!window.cwdSnapshot ||
-				!Array.isArray(window.sessions) ||
-				(group ? (window.sessions.length !== 0 || window.activeSession !== "") : (window.sessions.length === 0 || !window.sessions.includes(window.activeSession))) ||
-				!window.parkedContexts ||
-				typeof window.parkedContexts !== "object" ||
-				Array.isArray(window.parkedContexts)
-			) {
-				throw new Error(`window "${window.id ?? "unknown"}" has invalid workspace-history data`);
-			}
+			if (!window.cwdSnapshot) throw new Error(`window "${window.id ?? "unknown"}" has invalid workspace-history data`);
 			if (window.creationOperationId !== undefined || window.creationRequestHash !== undefined) {
 				if (window.type !== "group" || typeof window.creationOperationId !== "string" || !window.creationOperationId ||
-					typeof window.creationRequestHash !== "string" || !/^[0-9a-f]{64}$/.test(window.creationRequestHash) ||
+					typeof window.creationRequestHash !== "string" || !SHA256_HEX.test(window.creationRequestHash) ||
 					creationOperations.has(window.creationOperationId) || Object.hasOwn(windows.retiredCreationOperations ?? {}, window.creationOperationId)) {
 					throw new Error(`window "${window.id}" has invalid creation operation`);
 				}
 				creationOperations.add(window.creationOperationId);
 			}
-			if (group) {
-				if (!Array.isArray(window.roomSessionIds) || window.roomSessionIds.length === 0 || !window.roomSessionIds.includes(window.activeRoomSessionId ?? "")) {
-					throw new Error(`group window "${window.id}" has invalid room session index`);
-				}
-				if (Object.keys(window.parkedContexts).length > 0) throw new Error(`group window "${window.id}" cannot park contexts`);
-				for (const roomSessionId of window.roomSessionIds) {
-					const room = windows.roomSessions[roomSessionId];
-					if (!room || room.roomId !== window.id) throw new Error(`group window "${window.id}" references missing room session: ${roomSessionId}`);
-					if (room.cwdSnapshot !== window.cwdSnapshot || room.workspaceId !== window.workspaceId) throw new Error(`room session "${roomSessionId}" context mismatch`);
+			if (window.type === "group") {
+				for (const roomSessionId of window.roomSessionIds ?? []) {
+					const room = windows.roomSessions[roomSessionId]!;
 					if (room.workspaceId) {
 						const workspace = await this.workspaces.get(room.workspaceId);
 						if (!workspace || workspace.canonicalPath !== room.cwdSnapshot) throw new Error(`room session "${roomSessionId}" workspace mismatch`);
 					}
-					let managers = 0;
-					for (const participant of Object.values(windows.participantSessions)) {
-						if (participant.roomSessionId !== roomSessionId) continue;
-						if (participant.state === "active" && participant.role === "manager") managers += 1;
-						const owner = sessionOwners.get(participant.agentSessionId);
-						if (owner) throw new Error(`participant session "${participant.agentSessionId}" belongs to multiple rooms: ${owner}, ${roomSessionId}`);
-						sessionOwners.set(participant.agentSessionId, roomSessionId);
-					}
-					if (managers !== 1) throw new Error(`room session "${roomSessionId}" requires exactly one active manager binding`);
 				}
 				continue;
 			}
@@ -685,13 +612,9 @@ export class TeamsStore {
 			for (const { key, context, active } of contexts) {
 				if (
 					(context.workspaceId !== undefined && (typeof context.workspaceId !== "string" || !context.workspaceId)) ||
-					typeof context.cwdSnapshot !== "string" ||
-					!context.cwdSnapshot ||
-					!Array.isArray(context.sessions) ||
-					context.sessions.length === 0 ||
-					!context.sessions.includes(context.activeSession) ||
-					key !== windowContextKey(context.workspaceId, context.cwdSnapshot) ||
-					(!active && key === activeKey)
+					typeof context.cwdSnapshot !== "string" || !context.cwdSnapshot ||
+					!Array.isArray(context.sessions) || context.sessions.length === 0 || !context.sessions.includes(context.activeSession) ||
+					key !== windowContextKey(context.workspaceId, context.cwdSnapshot) || (!active && key === activeKey)
 				) {
 					throw new Error(`window "${window.id}" has invalid parked workspace context: ${key}`);
 				}
@@ -724,44 +647,17 @@ export class TeamsStore {
 
 	/** Run `fn` after all previously queued mutations, so they execute in order. */
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const guarded = () => {
+		return this.queue.run(() => {
 			if (this.persistenceUncertain) throw new Error("Teams registry durability uncertain; restart for recovery");
 			return fn();
-		};
-		const run = this.queue.then(guarded, guarded);
-		this.queue = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
+		});
 	}
 
-	private async writeJsonFile(file: string, data: unknown): Promise<void> {
-		await mkdir(path.dirname(file), { recursive: true });
-		const tmp = `${file}.${randomUUID().slice(0, 8)}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		try {
-			handle = await open(tmp, "wx", 0o600);
-			await handle.writeFile(JSON.stringify(data, null, 2) + "\n");
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(tmp, file);
-		} catch (error) {
-			await handle?.close().catch(() => undefined);
-			await unlink(tmp).catch(() => undefined);
-			throw error;
-		}
-		let directory: Awaited<ReturnType<typeof open>> | undefined;
-		try {
-			directory = await open(path.dirname(file), "r");
-			await directory.sync();
-		}
-		catch (error) {
-			this.persistenceUncertain = true;
-			throw error;
-		}
-		finally { await directory?.close(); }
+	private writeJsonFile(file: string, data: unknown): Promise<void> {
+		return writeAtomicJson(file, data, {
+			pretty: true,
+			onUncertain: () => { this.persistenceUncertain = true; },
+		});
 	}
 
 	// ---- agents registry ----
@@ -1700,13 +1596,6 @@ export class TeamsStore {
 		return (await this.windowsFileData()).participantSessions[agentSessionId];
 	}
 
-	async listRoomSessions(windowId: string): Promise<RoomSessionRefV4[]> {
-		const data = await this.windowsFileData();
-		const window = data.windows[windowId];
-		if (!window || window.type !== "group") return [];
-		return (window.roomSessionIds ?? []).flatMap((id) => data.roomSessions[id] ? [data.roomSessions[id]!] : []);
-	}
-
 	async workspaceForSession(sessionId: string): Promise<string> {
 		const context = await this.contextForSession(sessionId);
 		if (!context) throw new Error(`session has no window owner: ${sessionId}`);
@@ -2469,15 +2358,6 @@ export class TeamsStore {
 		return { sessions, active };
 	}
 
-	/** group 的 RoomSession 索引（与 windowSessionList 的 Manager Agent Session 列表区分）。 */
-	async windowRoomSessionList(windowId: string): Promise<{ roomSessions: string[]; active: string }> {
-		const w = await this.getWindow(windowId);
-		if (!w || w.type !== "group") throw new Error("window_has_no_room_session");
-		const roomSessions = w.roomSessionIds ?? [];
-		if (!roomSessions.length) throw new Error("window_has_no_room_session");
-		return { roomSessions, active: w.activeRoomSessionId ?? roomSessions[0]! };
-	}
-
 	async managerSessionForRoom(roomSessionId: string): Promise<string | undefined> {
 		const data = await this.windowsFileData();
 		return Object.values(data.participantSessions).find((participant) =>
@@ -2485,8 +2365,6 @@ export class TeamsStore {
 	}
 
 	async sessionRef(sessionId: string): Promise<WindowSessionRef | undefined> { return (await this.windowsFileData()).sessionRefs[sessionId]; }
-	async ownerAgentOfSession(sessionId: string): Promise<AgentConfig | undefined> { const ref = await this.sessionRef(sessionId); return ref ? this.getAgent(ref.ownerAgentId) : undefined; }
-	async sessionsOwnedBy(agentId: string): Promise<WindowSessionRef[]> { return Object.values((await this.windowsFileData()).sessionRefs).filter(ref => ref.ownerAgentId === agentId); }
 
 	async eligibleWorkersFor(window: Pick<WindowConfig, "type" | "members">): Promise<AgentConfig[]> {
 		return eligibleWorkers(await this.listAgents(), window);
@@ -2499,12 +2377,6 @@ export class TeamsStore {
 		const w = await this.getWindow(windowId);
 		if (!w || w.type === "solo" || w.members.length === 0) return [];
 		return enabled.filter((a) => w.members.includes(a.name));
-	}
-
-	/** Members for the window that owns a pi session. */
-	async membersForSession(sessionId: string): Promise<AgentConfig[]> {
-		const w = await this.windowForSession(sessionId);
-		return w ? this.windowMembers(w.id) : [];
 	}
 
 	/** When a pi session is deleted outside the window API: purge it from any

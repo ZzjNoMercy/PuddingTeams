@@ -1,21 +1,18 @@
 #!/usr/bin/env node
 /**
- * 开发态启动（单命令）：构建 main/preload → 拉起 dev 栈（server :8933 + web
- * :8934，若尚未运行）→ 就绪后启动 electron 壳加载 Next dev server。
- *
- * - 检测到 :8933/:8934 已在跑（比如另开终端 `pnpm dev`）则直接复用，不重复起；
- * - electron 退出时，若 dev 栈是本脚本拉起的，按进程组一并 SIGTERM 收掉。
+ * 开发态启动（单命令）：构建 main/preload → 清理残留端口 → 拉起 dev 栈
+ * （server :8933 + web :8934）→ 就绪后启动 electron 壳加载 Next dev server。
+ * electron 退出时按进程组一并 SIGTERM 收掉 dev 栈。
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { buildElectron } from "./build.mjs";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(root, "..");
-const outdir = path.join(root, "dist");
 const electronPath = require("electron");
 
 const WEB_URL = "http://localhost:8934";
@@ -42,28 +39,13 @@ async function waitFor(url, label, timeoutMs = READY_TIMEOUT_MS) {
 	return false;
 }
 
-await build({
-	entryPoints: {
-		main: path.join(root, "src", "main.ts"),
-		preload: path.join(root, "src", "preload.ts"),
-	},
-	outdir,
-	outExtension: { ".js": ".cjs" },
-	bundle: true,
-	platform: "node",
-	format: "cjs",
-	target: "node22",
-	external: ["electron"],
-	sourcemap: true,
-	logLevel: "warning",
-});
+await buildElectron();
 
 let devProcess = null;
 
 async function main() {
-	// 先清一次端口：复用仓库 kill-ports 逻辑。此时我们尚未建立任何到
-	// 8933/8934 的探活连接，不会被 lsof 误杀（这正是直接跑根 `pnpm dev`
-	// 时 predev kill-ports 杀本脚本的根因）。
+	// 先清一次端口：复用仓库 kill-ports 逻辑。此时尚未建立任何到 8933/8934
+	// 的探活连接，不会被 lsof 误杀。
 	const { status, error } = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "kill-ports.mjs")], {
 		cwd: repoRoot,
 		stdio: "inherit",
@@ -77,13 +59,7 @@ async function main() {
 		process.exit(1);
 	}
 
-	if ((await isUp(WEB_URL)) && (await isUp(HEALTH_URL))) {
-		// dev server 已在跑（另开终端的 pnpm dev），直接复用。
-		startElectron();
-		return;
-	}
-
-	console.log("▸ dev server（:8933/:8934）未运行，自动拉起 …");
+	console.log("▸ 拉起 dev server（:8933/:8934）…");
 	// 直接起 server + web 两个 dev，不经过根 pnpm dev 的 predev（其 kill-ports
 	// 会用 lsof 误杀正在探活的本脚本）。detached 便于退出时整组回收。
 	devProcess = spawn(

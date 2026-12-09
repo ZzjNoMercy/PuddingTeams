@@ -3,13 +3,10 @@ import { constants as fsConstants } from "node:fs";
 import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import { probeKnowledgeRoot, type KnowledgeRootProbe } from "./probe.js";
 
-export class KnowledgeProbeError extends Error {
-	constructor(readonly code: "not_found" | "invalid_path", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeProbeError extends DomainError<"not_found" | "invalid_path"> {}
 
 export interface KnowledgeProbeRecord {
 	probeId: string;

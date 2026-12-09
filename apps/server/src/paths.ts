@@ -156,20 +156,12 @@ function processAlive(pid: number): boolean {
  * 每个候选进程创建独立的 lease 文件，文件名在写入内容之前就包含 PID。
  * 随后扫描同目录：存在其他存活进程的候选文件就拒绝启动。两个同时
  * 回收 stale 文件的进程不会删除彼此的新文件；同时竞选可能双双拒绝，
- * 但绝不能双双取得单写者资格。遗留单文件 lease 一律拒绝，避免
- * 无法确认旧版后端是否仍在写入。仅支持本机文件系统上的单写者语义。
+ * 但绝不能双双取得单写者资格。仅支持本机文件系统上的单写者语义。
  */
 export async function acquireLease(paths: PuddingTeamsPaths): Promise<() => Promise<void>> {
 	const directory = path.join(paths.runtime, "backend.leases");
 	await mkdir(directory, { recursive: true });
 	const payload: LeasePayload = { pid: process.pid, startedAt: new Date().toISOString() };
-	const legacyFile = path.join(paths.runtime, "backend.lease");
-	try {
-		await access(legacyFile);
-		throw new Error(`检测到旧版后端 lease，无法确认是否仍在写入，拒绝启动：${legacyFile}`);
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-	}
 	const filename = `${process.pid}-${randomUUID()}.json`;
 	const file = path.join(directory, filename);
 	const handle = await open(file, "wx", 0o600);

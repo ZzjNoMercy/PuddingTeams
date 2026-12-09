@@ -1,15 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { access, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { createInstalledHarness } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-extension-gate.mjs /absolute/path/to/puddingteams');
-
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-extension-gate-home-');
+const { cli, home, request, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-extension-gate-home-',
+  usage: 'node scripts/verify-installed-extension-gate.mjs /absolute/path/to/puddingteams',
+});
 const source = path.join(home, 'fixture-extension');
 await mkdir(source);
 const manifestPath = path.join(source, 'pudding-extension.json');
@@ -21,24 +18,8 @@ const manifest = (version) => ({
 await writeFile(manifestPath, JSON.stringify(manifest('1.0.0')));
 await writeFile(path.join(source, 'index.mjs'), 'export const extension = { manifest: { id: "fixture-extension", kind: "capability", name: "Fixture", version: "1", tools: [{ name: "check", activation: "always" }] }, register() {} };');
 
-const env = { ...process.env, HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const reserve = createServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-  const response = await fetch(base + route, {
-    method, headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
-  });
-  return { status: response.status, body: await response.json() };
-};
-
-let started = false;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await start();
   const enabled = await request('PUT', '/api/extensions/developer-mode', { enabled: true });
   assert.equal(enabled.status, 200, JSON.stringify(enabled.body));
   const installed = await request('POST', '/api/extensions/install', { path: source });
@@ -69,16 +50,14 @@ try {
   });
   assert.equal(managerPatch.status, 200, JSON.stringify(managerPatch.body));
   assert.equal(managerPatch.body.revision, afterDisable.body.revision + 1);
-  await run(cli, ['stop'], { env, timeout: 20000 });
-  started = false;
+  await stop();
   const pending = path.join(home, 'state', 'extension-mutation-pending.json');
   await writeFile(pending, JSON.stringify({ version: 1, agentIds: ['manager'] }) + '\n');
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await start();
   const afterRecovery = await request('GET', '/api/agents/manager/extensions');
   assert.equal(afterRecovery.body.revision, managerPatch.body.revision + 1, '启动必须先完成 Extension 待对账修订');
   await assert.rejects(() => access(pending), { code: 'ENOENT' });
   console.log(JSON.stringify({ home, cli, initialRevision: initial.body.revision, bindingRevision: afterBinding.body.revision, updateRevision: afterUpdate.body.revision, developerModeOffRevision: afterDisable.body.revision, managerPatchRevision: managerPatch.body.revision, recoveryRevision: afterRecovery.body.revision }, null, 2));
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20000 }).catch(() => {});
+  await stop();
 }

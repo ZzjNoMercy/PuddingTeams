@@ -53,7 +53,7 @@ test("adopt 落盘信封并可跨实例重载；修订号乐观并发", async ()
 	assert.deepEqual(again.adopted[0], { path: "b.md", identityKey: "id:n-b", contentHash: hashOf("b") });
 });
 
-test("adopt 同路径身份键变化时替换旧键；removeEntries 移除并推进修订", async () => {
+test("adopt 同路径身份键变化时替换旧键", async () => {
 	const dir = await mkdtemp(path.join(tmpdir(), "pt-acceptance-rekey-"));
 	const store = new KnowledgeAcceptanceStore(dir);
 	await store.adopt("b1", [{ relativePath: "a.md", contentHash: hashOf("v1"), acceptedBy: "me" }], 0);
@@ -61,14 +61,9 @@ test("adopt 同路径身份键变化时替换旧键；removeEntries 移除并推
 		{ relativePath: "a.md", declaredNoteId: "n-a", contentHash: hashOf("v2"), acceptedBy: "me" },
 	], 1);
 	assert.deepEqual(adopted[0]?.identityKey, "id:n-a");
-	let snapshot = await store.getSnapshot("b1");
+	const snapshot = await store.getSnapshot("b1");
 	assert.deepEqual(Object.keys(snapshot.entries), ["id:n-a"]);
 	assert.equal(snapshot.entries["id:n-a"]?.contentHash, hashOf("v2"));
-
-	await store.removeEntries("b1", ["id:n-a", "path:ghost.md"]);
-	snapshot = await store.getSnapshot("b1");
-	assert.equal(Object.keys(snapshot.entries).length, 0);
-	assert.equal(snapshot.acceptanceRevision, 3);
 });
 
 test("getSnapshot 返回冻结视图，账本缺失时为空账本", async () => {

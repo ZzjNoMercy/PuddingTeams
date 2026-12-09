@@ -1,6 +1,5 @@
-import { schemaEntityDirectory } from "./schema-layout.js";
 import { constants as fsConstants } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import type { KnowledgeBinding } from "./contracts.js";
 import { validateTeamsNote } from "./note-validation.js";
@@ -191,3 +190,16 @@ export function assessAcceptedNote(
 	if (reasons.length === 0) return undefined;
 	return { path: relativePath, entity: type, reasons: [...new Set(reasons)] };
 }
+
+/** Stored paths stay relative to binding.contentRoot. */
+export async function schemaContentPrefix(binding: KnowledgeBinding, schema?: TeamsSchemaPreset): Promise<string> {
+	if (!schema || binding.contentRoot !== binding.canonicalBindingRoot) return "";
+	const wiki = await lstat(path.join(binding.contentRoot, "wiki")).catch(() => null);
+	const index = wiki?.isDirectory() && !wiki.isSymbolicLink() ? await lstat(path.join(binding.contentRoot, "wiki", "index.md")).catch(() => null) : null;
+	if (!index?.isFile() || index.isSymbolicLink()) return "";
+	const flat = await Promise.all(schema.entities.map(entity => lstat(path.join(binding.contentRoot, entity.directory)).catch(() => null)));
+	if (flat.some(entry => entry?.isDirectory() && !entry.isSymbolicLink())) return "";
+	return "wiki/";
+}
+
+export function schemaEntityDirectory(prefix: string, directory: string): string { return `${prefix}${directory}`; }

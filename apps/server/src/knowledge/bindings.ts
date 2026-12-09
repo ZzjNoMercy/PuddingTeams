@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { KnowledgeBinding } from "./contracts.js";
 import { probeKnowledgeRoot } from "./probe.js";
 import { resolveEffectiveSchema } from "./schema-impact.js";
@@ -11,11 +12,7 @@ interface BindingFile {
 	bindings: Record<string, KnowledgeBinding>;
 }
 
-export class KnowledgeBindingError extends Error {
-	constructor(readonly code: "invalid_input" | "overlapping_root" | "revision_conflict" | "not_found" | "root_changed", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeBindingError extends DomainError<"invalid_input" | "overlapping_root" | "revision_conflict" | "not_found" | "root_changed"> {}
 
 /** apply 阶段已完成的探测/计划结果；传入时登记不再重新决定四根，仅复核根身份未漂移。 */
 export interface PreparedBindingRoot {

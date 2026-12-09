@@ -251,11 +251,6 @@ async function realpathSafe(input: string): Promise<string> {
 	catch { throw new WorkspaceExecutionError("workspace_not_found", `workspace is unavailable: ${input}`); }
 }
 
-async function isSymlinkOrUnsupported(target: string): Promise<boolean> {
-	const info = await lstat(target);
-	return info.isSymbolicLink();
-}
-
 /** Walk only files selected by the Git index plus non-ignored untracked files. */
 async function gitPaths(root: string): Promise<string[]> {
 	const tracked = await command("git", ["-C", root, "ls-files", "-z"]);

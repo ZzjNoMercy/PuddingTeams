@@ -30,56 +30,9 @@ function makeApp(): FastifyInstance {
 	return app;
 }
 
-const SKILL_BODY = { content: "做某件事的步骤。\n\n1. 先这样\n2. 再那样", description: "测试技能" };
-
-test("resources: skill CRUD 全链路", async (t) => {
+test("resources: template 重名 409 与 slug 校验 400", async (t) => {
 	useAgentDir(t);
 	const app = makeApp();
-
-	const created = await app.inject({ method: "POST", url: "/api/resources/skills", payload: { name: "my-skill", ...SKILL_BODY } });
-	assert.equal(created.statusCode, 201);
-	const createdBody = created.json();
-	assert.equal(createdBody.skill.name, "my-skill");
-	assert.equal(createdBody.skill.description, "测试技能");
-	assert.ok(createdBody.skill.path.endsWith(path.join("skills", "my-skill", "SKILL.md")));
-	assert.deepEqual(createdBody.diagnostics, []);
-
-	const list = await app.inject({ method: "GET", url: "/api/resources/skills" });
-	assert.equal(list.statusCode, 200);
-	assert.deepEqual(list.json().skills.map((s: { name: string }) => s.name), ["my-skill"]);
-
-	const one = await app.inject({ method: "GET", url: "/api/resources/skills/my-skill" });
-	assert.equal(one.statusCode, 200);
-	assert.equal(one.json().skill.content, SKILL_BODY.content);
-
-	const updated = await app.inject({
-		method: "PUT",
-		url: "/api/resources/skills/my-skill",
-		payload: { ...SKILL_BODY, description: "改过的描述", disableModelInvocation: true },
-	});
-	assert.equal(updated.statusCode, 200);
-	assert.equal(updated.json().skill.description, "改过的描述");
-	assert.equal(updated.json().skill.disableModelInvocation, true);
-	assert.equal((await app.inject({ method: "GET", url: "/api/resources/skills" })).json().skills[0].disableModelInvocation, true);
-
-	const removed = await app.inject({ method: "DELETE", url: "/api/resources/skills/my-skill" });
-	assert.equal(removed.statusCode, 204);
-	assert.equal((await app.inject({ method: "GET", url: "/api/resources/skills/my-skill" })).statusCode, 404);
-	assert.equal((await app.inject({ method: "DELETE", url: "/api/resources/skills/my-skill" })).statusCode, 404);
-});
-
-test("resources: 重名 409 与 slug 校验 400", async (t) => {
-	useAgentDir(t);
-	const app = makeApp();
-	await app.inject({ method: "POST", url: "/api/resources/skills", payload: { name: "dup", ...SKILL_BODY } });
-	const dup = await app.inject({ method: "POST", url: "/api/resources/skills", payload: { name: "dup", ...SKILL_BODY } });
-	assert.equal(dup.statusCode, 409);
-
-	for (const bad of ["Bad", "-lead", "under_score", "a".repeat(65), ""]) {
-		const res = await app.inject({ method: "POST", url: "/api/resources/skills", payload: { name: bad, ...SKILL_BODY } });
-		assert.equal(res.statusCode, 400, `slug ${JSON.stringify(bad)} 应 400`);
-	}
-
 	await app.inject({ method: "POST", url: "/api/resources/templates", payload: { name: "dup", content: "x $1" } });
 	assert.equal(
 		(await app.inject({ method: "POST", url: "/api/resources/templates", payload: { name: "dup", content: "x $1" } })).statusCode,
@@ -317,11 +270,6 @@ test("resources: 坏 SKILL.md 在 list diagnostics 中暴露", async (t) => {
 	assert.equal(one.statusCode, 200);
 	assert.equal(one.json().skill.content, "没有描述");
 	// 修复后重新入列。
-	const fixed = await app.inject({
-		method: "PUT",
-		url: "/api/resources/skills/broken-skill",
-		payload: { content: "修好了", description: "修复" },
-	});
-	assert.equal(fixed.statusCode, 200);
+	writeFileSync(path.join(broken, "SKILL.md"), "---\nname: broken-skill\ndescription: 修复\n---\n\n修好了\n");
 	assert.deepEqual((await app.inject({ method: "GET", url: "/api/resources/skills" })).json().skills.map((s: { name: string }) => s.name), ["broken-skill"]);
 });

@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { SerialQueue, writeAtomicJson } from "./atomic-json.js";
 import {
 	DEFAULT_WORKER_RESULT_CONTEXT,
 	validateWorkerResultContext,
@@ -130,9 +131,9 @@ export class HarnessSettingsConflictError extends Error {
 
 export class ProductSettingsStore {
 	private readonly file: string;
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 
-	constructor(private readonly configDir: string) {
+	constructor(configDir: string) {
 		this.file = path.join(configDir, "product.json");
 	}
 
@@ -218,17 +219,16 @@ export class ProductSettingsStore {
 		}
 	}
 
-	async setDeveloperMode(enabled: boolean): Promise<ProductSettings> {
-		const run = this.queue.then(async () => {
+	private save(settings: ProductSettings): Promise<void> {
+		return writeAtomicJson(this.file, settings, { pretty: true, fsync: false, dirSync: false, exclusive: false });
+	}
+
+	setDeveloperMode(enabled: boolean): Promise<ProductSettings> {
+		return this.queue.run(async () => {
 			const settings = { ...(await this.get()), developerMode: enabled };
-			await mkdir(this.configDir, { recursive: true });
-			const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-			await writeFile(tmp, JSON.stringify(settings, null, 2) + "\n", "utf-8");
-			await rename(tmp, this.file);
+			await this.save(settings);
 			return settings;
 		});
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
 	}
 
 	/** 日志开关与级别：改动立即生效，不参与 Harness 的 revision/冲突协议。 */
@@ -237,7 +237,7 @@ export class ProductSettingsStore {
 		if (input.level !== undefined && !LOG_LEVELS.includes(input.level as SelectableLogLevel)) {
 			throw new Error(`logging.level 必须是 ${LOG_LEVELS.join(" | ")}`);
 		}
-		const run = this.queue.then(async () => {
+		return this.queue.run(async () => {
 			const current = await this.get();
 			const settings: ProductSettings = {
 				...current,
@@ -246,21 +246,12 @@ export class ProductSettingsStore {
 					level: (input.level as SelectableLogLevel | undefined) ?? current.logging.level,
 				},
 			};
-			await mkdir(this.configDir, { recursive: true });
-			const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-			await writeFile(tmp, JSON.stringify(settings, null, 2) + "\n", "utf-8");
-			await rename(tmp, this.file);
+			await this.save(settings);
 			return settings;
 		});
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
 	}
 
-	async setWorkerResultContext(input: Partial<WorkerResultContextSettings>): Promise<ProductSettings> {
-		return this.setHarness({ workerResults: input });
-	}
-
-	async setHarness(input: {
+	setHarness(input: {
 		codeSearch?: Partial<HarnessCodeSearchSettings>;
 		workerResults?: Partial<WorkerResultContextSettings>;
 		goalActivation?: Partial<GoalActivationSettings>;
@@ -268,7 +259,7 @@ export class ProductSettingsStore {
 		verification?: VerificationSettingsPatch;
 		workspaceExecution?: WorkspaceExecutionSettingsPatch;
 	}, expectedRevision?: string): Promise<ProductSettings> {
-		const run = this.queue.then(async () => {
+		return this.queue.run(async () => {
 			const current = await this.get();
 			const currentRevision = harnessSettingsRevision(current.harness);
 			if (expectedRevision !== undefined && expectedRevision !== currentRevision) throw new HarnessSettingsConflictError(currentRevision);
@@ -343,14 +334,9 @@ export class ProductSettingsStore {
 					workspaceExecution,
 				},
 			};
-			await mkdir(this.configDir, { recursive: true });
-			const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-			await writeFile(tmp, JSON.stringify(settings, null, 2) + "\n", "utf-8");
-			await rename(tmp, this.file);
+			await this.save(settings);
 			return this.get();
 		});
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
 	}
 }
 

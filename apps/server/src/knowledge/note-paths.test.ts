@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isControlDocument } from "./note-paths.js";
+import { isControlDocument } from "./contracts.js";
 
 test("契约、首页与日志在任何库形态下都不是笔记", () => {
 	// 纯 Markdown 库（contentRoot = 库根）与 managed-wiki 库（contentRoot = wiki/）都要覆盖。

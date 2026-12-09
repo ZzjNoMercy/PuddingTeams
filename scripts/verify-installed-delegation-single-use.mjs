@@ -1,20 +1,18 @@
 import { registerCodexFixture, registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp, readFile, readdir, writeFile, chmod } from 'node:fs/promises';
+import { readFile, writeFile, chmod } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { closeServer, createInstalledHarness, listenServer, waitUntil } from './lib/installed-harness.mjs';
 
 // 第一阶段安装态验证：Manager 原生工具恢复（write 真实落盘）、
 // NativeExecution 证据台账封存、群聊人数与范围约束、实际委派。
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-delegation-single-use.mjs /absolute/path/to/puddingteams');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-native-tools-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
+const { home, base, request, ok, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-native-tools-',
+  usage: 'node scripts/verify-installed-delegation-single-use.mjs /absolute/path/to/puddingteams',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+  idempotency: (method, route) => method === 'POST' && (/^\/api\/sessions\/[^/]+\/messages$/.test(route) || route === '/api/rooms'),
+});
 const worker = path.join(home, 'native-worker.sh');
 await writeFile(worker, `#!/bin/sh
 printf '%s\\n' invoked >> '${home}/worker-invocations.log'
@@ -45,41 +43,10 @@ const mock = createServer(async (req, res) => {
  res.end('data: [DONE]\n\n');
 });
 mock.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-await new Promise((resolve, reject) => { mock.once('error', reject); mock.listen(0, '127.0.0.1', resolve); });
-const modelPort = mock.address().port;
-const reserve = createTcpServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-	const headers = body === undefined ? {} : { 'content-type': 'application/json' };
-	if (method === 'POST' && (/^\/api\/sessions\/[^/]+\/messages$/.test(route) || route === '/api/rooms')) headers['idempotency-key'] = randomUUID();
-	const response = await fetch(base + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
-	return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body) => { const result = await request(method, route, body); assert.equal(result.status, 200, `${method} ${route}: ${JSON.stringify(result.body)}`); return result.body; };
-const waitFor = async (fn, label, timeout = 20000) => {
-	const deadline = Date.now() + timeout;
-	while (Date.now() < deadline) {
-		const result = await fn();
-		if (result) return result;
-		await new Promise((resolve) => setTimeout(resolve, 150));
-	}
-	throw new Error(`timeout waiting for ${label}`);
-};
-const findFile = async (dir, name) => {
-	for (const entry of await readdir(dir, { withFileTypes: true })) {
-		const full = path.join(dir, entry.name);
-		if (entry.isDirectory()) { const found = await findFile(full, name).catch(() => undefined); if (found) return found; }
-		else if (entry.name === name) return full;
-	}
-	return undefined;
-};
-let started = false;
+const modelPort = await listenServer(mock);
+const waitFor = (fn, label, timeoutMs = 20_000) => waitUntil(fn, { timeoutMs, intervalMs: 150, message: `timeout waiting for ${label}` });
 try {
-	await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-	started = true;
+	await start();
 	const catalog = await ok('GET', '/api/providers/custom');
 	await ok('PUT', '/api/providers/custom/fixture', { expectedRevision: catalog.revision, name: 'Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', models: [{ id: 'fixture-model' }] });
 	await ok('POST', '/api/providers/fixture/key', { apiKey: 'fixture-only' });
@@ -119,8 +86,8 @@ try {
 
 	const count = (await readFile(path.join(home, 'worker-invocations.log'), 'utf8')).trim().split('\n').length;
 	assert.equal(count, 2);
-	await run(cli, ['stop'], { env, timeout: 20000 }); started = false;
-	await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 }); started = true;
+	await stop();
+	await start();
 	await new Promise(resolve => setTimeout(resolve, 2500));
 	assert.equal((await readRecords()).filter(record => record.managerSessionId === group.activeSession).length, 2);
 	assert.equal((await readFile(path.join(home, 'worker-invocations.log'), 'utf8')).trim().split('\n').length, 2, 'cold recovery never reruns Worker');
@@ -129,7 +96,7 @@ try {
 	console.log(JSON.stringify({ home, group: group.id, session: group.activeSession, ids: records.map(record => record.id), operations: records.map(record => record.operationId), driverStarts: count, deliveries: outbox.deliveries }, null, 2));
 
 } finally {
-	if (started) await run(cli, ['stop'], { env, timeout: 20000 }).catch(() => {});
+	await stop();
 	for (const socket of sockets) socket.destroy();
-	await new Promise((resolve) => mock.close(resolve));
+	await closeServer(mock);
 }

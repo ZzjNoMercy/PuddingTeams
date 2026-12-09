@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { KnowledgeSelection } from "./contracts.js";
 import type { KnowledgeBindingRegistry } from "./bindings.js";
 
 interface SelectionFile { version: 1; selections: Record<string, KnowledgeSelection> }
 
-export class KnowledgeSelectionError extends Error {
-	constructor(readonly code: "invalid_selection" | "revision_conflict", message: string) { super(message); }
-}
+export class KnowledgeSelectionError extends DomainError<"invalid_selection" | "revision_conflict"> {}
 
 /** Per-owner, per-context source choice. Selection never changes directory trust. */
 export class KnowledgeSelectionStore {

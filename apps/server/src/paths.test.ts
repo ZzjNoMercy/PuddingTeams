@@ -111,15 +111,6 @@ test("Lease：stale（进程已死）自动回收重建", async () => {
 	await release();
 });
 
-test("Lease：遗留单文件存在时安全拒绝，不删除未知旧实例的凭据", async () => {
-	const paths = resolvePuddingTeamsPaths({ PUDDINGTEAMS_HOME: freshHome() });
-	await ensurePaths(paths);
-	const legacyFile = path.join(paths.runtime, "backend.lease");
-	writeFileSync(legacyFile, "not json\n");
-	await assert.rejects(() => acquireLease(paths), /旧版后端 lease/);
-	assert.equal(existsSync(legacyFile), true);
-});
-
 test("Lease：同时竞选同一 Home 最多一个取得资格，释放只删除自己的文件", async () => {
 	const paths = resolvePuddingTeamsPaths({ PUDDINGTEAMS_HOME: freshHome() });
 	await ensurePaths(paths);

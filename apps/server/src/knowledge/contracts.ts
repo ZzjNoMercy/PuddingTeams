@@ -70,43 +70,6 @@ export interface KnowledgeContextSnapshot {
 	createdAt: string;
 }
 
-export type CompileJobStatus = "queued" | "running" | "candidate_ready" | "failed" | "cancelled";
-export interface CompileJob {
-	id: string;
-	operationId: string;
-	ownerId: string;
-	targetBindingId: string;
-	bindingRevision: number;
-	trustRevision: number;
-	rootIdentity: string;
-	/** Stable accepted-note identities selected for this Job, in source order. */
-	sourceAcceptanceIds: string[];
-	sourceSnapshotRefs: string[];
-	/** Frozen, materialized inputs. Never points at a live Wiki root. */
-	sourceSnapshotRoot: string;
-	/** Exact tree content at Job creation; rechecked around the Driver run. */
-	sourceSnapshotHash: string;
-	stagingRoot: string;
-	privateRoot: string;
-	compilerRef: string;
-	compilerPackageSha256: string;
-	agentId: string;
-	agentRevision: number;
-	task: string;
-	/** Frozen canonical structure instructions shown to the compiler, when present. */
-	schemaContract?: string;
-	commandPath: string;
-	commandSha256: string;
-	schemaHash?: string;
-	status: CompileJobStatus;
-	revision: number;
-	createdAt: string;
-	updatedAt: string;
-	delegationId?: string;
-	candidateBatchId?: string;
-	failureCode?: string;
-}
-
 export interface PublicationFile {
 	/** Binary images are reviewed files, excluded from the Markdown acceptance ledger. */
 	kind?: "image";
@@ -263,4 +226,24 @@ export function assertReviewMatchesBatch(batch: PublicationBatch, review: Review
 function sameMembers(actual: string[], expected: string[]): boolean {
 	return actual.length === expected.length && new Set(actual).size === actual.length &&
 		actual.every((item) => expected.includes(item));
+}
+
+const mutationQueues = new Map<string, Promise<unknown>>();
+
+/** Publication, recovery and observing disk must share one complete mutation boundary. */
+export async function withKnowledgeMutation<T>(bindingId: string, action: () => Promise<T>): Promise<T> {
+	const previous = mutationQueues.get(bindingId) ?? Promise.resolve();
+	const current = previous.then(action);
+	const settled = current.then(() => undefined, () => undefined);
+	mutationQueues.set(bindingId, settled);
+	try { return await current; } finally { if (mutationQueues.get(bindingId) === settled) mutationQueues.delete(bindingId); }
+}
+
+const CONTROL_DOCUMENTS = new Set(["agents.md", "claude.md", "index.md", "log.md"]);
+
+/** Control documents (AGENTS/CLAUDE/index/log at root or wiki/) are not ordinary notes. */
+export function isControlDocument(relativePath: string): boolean {
+	const parts = relativePath.split("/");
+	if (parts.length > 2 || (parts.length === 2 && parts[0] !== "wiki")) return false;
+	return CONTROL_DOCUMENTS.has(parts[parts.length - 1]!.toLowerCase());
 }

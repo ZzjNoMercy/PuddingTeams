@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { SqliteStore } from "../platform/sqlite-store.js";
 import type { StoredUpload } from "../store/uploads.js";
 import type { KnowledgeSourceStore } from "./sources.js";
 
@@ -15,12 +14,14 @@ const textOf = (content: unknown): string => Array.isArray(content) ? content.fi
 /** Host-only intake. Model text and disk paths are never interpreted as sources. */
 export class ChatKnowledgeIntake {
 	private readonly armed = new Map<string, { refs: ChatSourceRefs; prompt: string; priorUserIds: Set<string>; images: string[] }>();
-	constructor(private readonly deps: { stateDir: string; sources: KnowledgeSourceStore }) {}
-	private async database<T>(action: (db: DatabaseSync) => T): Promise<T> {
-		await mkdir(this.deps.stateDir, { recursive: true, mode: 0o700 });
-		const db = new DatabaseSync(path.join(this.deps.stateDir, "chat-knowledge-intakes.sqlite"));
-		try { db.exec("PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS intakes (operation_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)"); return action(db); }
-		finally { db.close(); }
+	private readonly sqlite: SqliteStore;
+	constructor(private readonly deps: { stateDir: string; sources: KnowledgeSourceStore }) {
+		this.sqlite = new SqliteStore(path.join(deps.stateDir, "chat-knowledge-intakes.sqlite"), {
+			schema: "CREATE TABLE IF NOT EXISTS intakes (operation_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)",
+		});
+	}
+	private database<T>(action: (db: import("node:sqlite").DatabaseSync) => T): Promise<T> {
+		return this.sqlite.run(action);
 	}
 	private async get(operationId: string): Promise<Intake | undefined> {
 		return this.database((db) => { const row = db.prepare("SELECT record_json FROM intakes WHERE operation_id=?").get(operationId) as { record_json: string } | undefined; return row && JSON.parse(row.record_json) as Intake; });

@@ -1,6 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { rename, mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { SAFE_OPERATION_KEY, SerialQueue, readJsonOrDefault, writeAtomicJson } from "../store/atomic-json.js";
 
 /**
  * RoomSession 公共活动/未读投影。事实源是 RoomEvent 序号；本文件只是可重建
@@ -20,42 +18,27 @@ interface ActivityState {
 	reads: Record<string, { revision: number; readAt: string }>;
 }
 
-const EMPTY: ActivityState = { version: 1, revisions: {}, reads: {} };
-const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
-
 export class RoomActivityStore {
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 
 	constructor(private readonly file: string) {}
 
-	private async read(): Promise<ActivityState> {
-		try {
-			const parsed = JSON.parse(await readFile(this.file, "utf8")) as Partial<ActivityState>;
-			if (parsed.version !== 1 || !parsed.revisions || typeof parsed.revisions !== "object" || Array.isArray(parsed.revisions)
+	private read(): Promise<ActivityState> {
+		return readJsonOrDefault(this.file, () => ({ version: 1, revisions: {}, reads: {} }), (raw) => {
+			const parsed = raw as Partial<ActivityState>;
+			if (!parsed || parsed.version !== 1 || !parsed.revisions || typeof parsed.revisions !== "object" || Array.isArray(parsed.revisions)
 				|| !parsed.reads || typeof parsed.reads !== "object" || Array.isArray(parsed.reads)) throw new Error("invalid room activity state");
 			return { version: 1, revisions: parsed.revisions, reads: parsed.reads };
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, revisions: {}, reads: {} };
-			throw error;
-		}
+		});
 	}
 
-	private async write(state: ActivityState): Promise<void> {
-		await mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
-		const temp = `${this.file}.${randomUUID()}.tmp`;
-		await writeFile(temp, JSON.stringify(state) + "\n", { mode: 0o600 });
-		await rename(temp, this.file);
-	}
-
-	private serialize<T>(operation: () => Promise<T>): Promise<T> {
-		const next = this.queue.then(operation, operation);
-		this.queue = next.then(() => undefined, () => undefined);
-		return next;
+	private write(state: ActivityState): Promise<void> {
+		return writeAtomicJson(this.file, state, { dirMode: 0o700, fsync: false, dirSync: false });
 	}
 
 	async record(roomSessionId: string, input: { eventId: string; at: string; preview: string; unread?: boolean }): Promise<RoomSessionActivityEntry> {
-		if (!SAFE_ID.test(roomSessionId)) throw new Error("invalid room session id");
-		return this.serialize(async () => {
+		if (!SAFE_OPERATION_KEY.test(roomSessionId)) throw new Error("invalid room session id");
+		return this.queue.run(async () => {
 			const state = await this.read();
 			const previous = state.revisions[roomSessionId];
 			const entry: RoomSessionActivityEntry = {
@@ -71,8 +54,8 @@ export class RoomActivityStore {
 	}
 
 	async removeRoom(roomSessionId: string): Promise<void> {
-		if (!SAFE_ID.test(roomSessionId)) throw new Error("invalid room session id");
-		await this.serialize(async () => {
+		if (!SAFE_OPERATION_KEY.test(roomSessionId)) throw new Error("invalid room session id");
+		await this.queue.run(async () => {
 			const state = await this.read();
 			if (!Object.hasOwn(state.revisions, roomSessionId) && !Object.hasOwn(state.reads, roomSessionId)) return;
 			delete state.revisions[roomSessionId];
@@ -82,8 +65,8 @@ export class RoomActivityStore {
 	}
 
 	async markRead(roomSessionId: string, expectedRevision?: number): Promise<{ readRevision: number; hasUnreadActivity: boolean; entry?: RoomSessionActivityEntry }> {
-		if (!SAFE_ID.test(roomSessionId)) throw new Error("invalid room session id");
-		return this.serialize(async () => {
+		if (!SAFE_OPERATION_KEY.test(roomSessionId)) throw new Error("invalid room session id");
+		return this.queue.run(async () => {
 			const state = await this.read();
 			const entry = state.revisions[roomSessionId];
 			const revision = entry?.revision ?? 0;
@@ -94,20 +77,19 @@ export class RoomActivityStore {
 		});
 	}
 
-	async status(roomSessionId: string): Promise<{ readRevision: number; hasUnreadActivity: boolean; entry?: RoomSessionActivityEntry }> {
-		if (!SAFE_ID.test(roomSessionId)) throw new Error("invalid room session id");
-		const state = await this.read();
+	private projectStatus(state: ActivityState, roomSessionId: string) {
 		const entry = state.revisions[roomSessionId];
 		const readRevision = state.reads[roomSessionId]?.revision ?? 0;
 		return { readRevision, hasUnreadActivity: (entry?.revision ?? 0) > readRevision, ...(entry ? { entry } : {}) };
 	}
 
+	async status(roomSessionId: string): Promise<{ readRevision: number; hasUnreadActivity: boolean; entry?: RoomSessionActivityEntry }> {
+		if (!SAFE_OPERATION_KEY.test(roomSessionId)) throw new Error("invalid room session id");
+		return this.projectStatus(await this.read(), roomSessionId);
+	}
+
 	async statuses(roomSessionIds: string[]): Promise<Map<string, { readRevision: number; hasUnreadActivity: boolean; entry?: RoomSessionActivityEntry }>> {
 		const state = await this.read();
-		return new Map(roomSessionIds.map((roomSessionId) => {
-			const entry = state.revisions[roomSessionId];
-			const readRevision = state.reads[roomSessionId]?.revision ?? 0;
-			return [roomSessionId, { readRevision, hasUnreadActivity: (entry?.revision ?? 0) > readRevision, ...(entry ? { entry } : {}) }];
-		}));
+		return new Map(roomSessionIds.map((id) => [id, this.projectStatus(state, id)]));
 	}
 }

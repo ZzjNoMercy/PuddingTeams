@@ -1,36 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import path from 'node:path';
-import { promisify } from 'node:util';
+import { createInstalledHarness, waitForBrowserHold } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-const mode = process.argv[3] ?? 'verify';
-if (!cli || !path.isAbsolute(cli) || !['verify', 'browser-hold'].includes(mode)) throw new Error('Usage: node scripts/verify-installed-agent-config-revision.mjs /absolute/path/to/puddingteams [verify|browser-hold]');
+const { cli, mode, home, base, request, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-agent-config-',
+  usage: 'node scripts/verify-installed-agent-config-revision.mjs /absolute/path/to/puddingteams [verify|browser-hold]',
+  modes: ['verify', 'browser-hold'],
+  defaultMode: 'verify',
+});
 
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-agent-config-');
-const env = { ...process.env, HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const reserve = createServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-  const response = await fetch(base + route, {
-    method,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
-  });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-
-let started = false;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await start();
   const create = await request('POST', '/api/agents', {
     name: 'fixture-worker', description: 'initial', enabled: false,
     invoke: { type: 'command', command: 'echo', runArgs: [] },
@@ -63,14 +42,7 @@ try {
   assert.equal(afterFull.description, 'full current');
   assert.equal(Object.hasOwn(afterFull, 'expectedRevision'), false);
   console.log(JSON.stringify({ home, base, cli, mode, results, fullStaleStatus: fullStale.status, fullCurrentStatus: fullCurrent.status, revisionFieldPersisted: false }, null, 2));
-  if (mode === 'browser-hold') {
-    await new Promise((resolve) => {
-      const done = () => { clearTimeout(timer); process.off('SIGINT', done); process.off('SIGTERM', done); resolve(); };
-      const timer = setTimeout(done, 15 * 60_000);
-      process.once('SIGINT', done);
-      process.once('SIGTERM', done);
-    });
-  }
+  if (mode === 'browser-hold') await waitForBrowserHold();
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20000 }).catch(() => {});
+  await stop();
 }

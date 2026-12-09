@@ -183,11 +183,6 @@ export interface WorkerActivity {
 	metadata?: Record<string, unknown>;
 }
 
-export interface WorkerActivityUpdateDetails {
-	activity: WorkerActivity;
-	[k: string]: unknown;
-}
-
 /** Connector execution boundary selected for one concrete Agent binding. */
 export type DriverTransport = "spawn" | "http" | "rpc" | "acp" | "sdk";
 
@@ -260,20 +255,6 @@ export interface InvocationContext {
 	idempotencyKey?: string;
 	/** Present only for purpose=verification; resolved by Harness, never accepted from a prompt. */
 	verificationProfile?: VerificationInvocationProfile;
-	/** Internal knowledge-compile process boundary. The host must issue and bind this
-	 * to a CompileJob; a Connector may only enforce it, never manufacture it. */
-	protectedCompile?: {
-		jobId: string;
-		stagingRoot: string;
-		commandPath: string;
-		commandSha256: string;
-		sandboxProfilePath: string;
-		sandboxProfileSha256: string;
-		/** Host-owned loopback Responses proxy; absent means no network allowance. */
-		modelChannel?: { port: number };
-		/** Complete replacement for the ordinary Agent/host environment. */
-		env: NodeJS.ProcessEnv;
-	};
 	/** 已注入凭证的环境变量。 */
 	env: NodeJS.ProcessEnv;
 	signal?: AbortSignal;

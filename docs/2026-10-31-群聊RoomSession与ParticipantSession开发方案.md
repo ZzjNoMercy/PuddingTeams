@@ -1,7 +1,7 @@
 # 群聊 RoomSession 与 ParticipantSession 开发方案
 
 > 日期：2026-10-31
-> 状态：产品模型、Q1–Q14 与三轮实现复审已回写，可进入垂直切片
+> 状态：基础底座（`windows.json` v4、`RoomEventStore`、`ParticipantBinding`、基础路由/账本）已合入 `main`；**融合三平面流式、同 cutoff 真并行多 `@`、原生 UI/多 `@` 防推挤、工具串扰三层防线、单次超长历史滚动公共摘要与级联删除增强的最终正式方案见 [`docs/2026-11-30-群聊最终融合方案.md`](./2026-11-30-群聊最终融合方案.md)**（两者演进冲突处以 `2026-11-30` 最终方案为准，本文 §16–§23 的基础契约与错误码继续有效）
 > 范围：先改造 `group`；`solo/direct` 保持现有行为。Manager 现有 Delegation 机制不重写。
 > 评审回写：第一轮 `.pudding/handoff/2026-10-31-群聊RoomSession方案评审.md`、第二轮 `.pudding/handoff/2026-10-31-群聊RoomSession方案评审-第二轮.md`、第三轮 `.pudding/handoff/2026-10-31-群聊RoomSession方案评审-第三轮.md` 的问题已逐项闭合。
 > 关联文档：`2026-08-05-房间即群聊-产品模型方案.md`、`2026-08-06-通用-agent-接入-底层与扩展方案.md`、`2026-08-14-会话记录格式与Harness消费.md`、`2026-08-17-提示词体系完整介绍.md`

@@ -319,6 +319,5 @@ test("入库审计查询按批次/类型过滤、分页有界，未装配时明�
 		assert.equal((await f.app.inject({ method: "GET", url: "/api/knowledge/audit?kind=review.approved" })).json().events.length, 1);
 		assert.equal((await f.app.inject({ method: "GET", url: "/api/knowledge/audit?limit=201" })).statusCode, 400);
 		assert.equal((await f.app.inject({ method: "GET", url: "/api/knowledge/audit?kind=bogus" })).statusCode, 400);
-		assert.equal((await f.app.inject({ method: "GET", url: `/api/knowledge/audit/${listed.json().events[0].id}` })).statusCode, 200);
 	} finally { await f.app.close(); }
 });

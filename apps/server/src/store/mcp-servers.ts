@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { ServerEntry } from "pi-mcp-adapter";
 import type { CredentialsStore } from "./credentials.js";
+import { SerialQueue, syncDirectory, writeAtomicJson } from "./atomic-json.js";
 
 const MCP_SERVER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const SECRET_KEY = /^[A-Z][A-Z0-9_]*$/;
@@ -166,7 +167,7 @@ function interpolateSecrets(value: string, secrets: Record<string, string>): str
 /** 全局 MCP Server Catalog；Server 事实与 Agent 选择分离。 */
 export class McpServerStore {
 	private readonly file: string;
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	private durabilityUnknown = false;
 
 	constructor(configDir: string, private readonly secrets: CredentialsStore) {
@@ -174,13 +175,10 @@ export class McpServerStore {
 	}
 
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const guarded = () => {
+		return this.queue.run(() => {
 			if (this.durabilityUnknown) throw new McpCatalogRecoveryRequiredError();
 			return fn();
-		};
-		const run = this.queue.then(guarded, guarded);
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
+		});
 	}
 
 	private async read(): Promise<McpServersFile> {
@@ -218,36 +216,18 @@ export class McpServerStore {
 	}
 
 	private async write(data: McpServersFile): Promise<void> {
-		const directory = path.dirname(this.file);
-		await mkdir(directory, { recursive: true });
-		const temp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		let renamed = false;
+		await writeAtomicJson(this.file, data, { pretty: true, dirSync: false });
 		try {
-			handle = await open(temp, "wx", 0o600);
-			await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`);
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(temp, this.file);
-			renamed = true;
-			await this.syncCatalogDirectory(directory);
-		} catch (error) {
-			if (handle) await handle.close().catch(() => undefined);
-			await unlink(temp).catch(() => undefined);
+			await this.syncCatalogDirectory(path.dirname(this.file));
+		} catch {
 			// rename 后同步失败时不能用可见字节判定持久提交。
-			if (renamed) {
-				this.durabilityUnknown = true;
-				throw new McpCatalogRecoveryRequiredError();
-			}
-			throw error;
+			this.durabilityUnknown = true;
+			throw new McpCatalogRecoveryRequiredError();
 		}
 	}
 
-	private async syncCatalogDirectory(directory: string): Promise<void> {
-		const dir = await open(directory, "r");
-		try { await dir.sync(); }
-		finally { await dir.close(); }
+	private syncCatalogDirectory(directory: string): Promise<void> {
+		return syncDirectory(directory);
 	}
 
 	/** Startup must reconcile the encrypted secret transaction before serving requests. */

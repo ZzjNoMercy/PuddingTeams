@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { KnowledgeBinding } from "./contracts.js";
 import { fileEntityIdentity } from "./probe.js";
 
@@ -16,11 +17,7 @@ export interface KnowledgeTreeNode {
 	children?: KnowledgeTreeNode[];
 }
 
-export class KnowledgeReadError extends Error {
-	constructor(readonly code: "invalid_path" | "not_found" | "too_large" | "root_changed", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeReadError extends DomainError<"invalid_path" | "not_found" | "too_large" | "root_changed"> {}
 
 function within(root: string, target: string): boolean {
 	const relative = path.relative(root, target);

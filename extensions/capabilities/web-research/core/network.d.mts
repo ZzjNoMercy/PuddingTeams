@@ -3,5 +3,4 @@ export interface RequestOptions { signal?: AbortSignal; proxy?: string; timeoutM
 export function publicAddress(address: string): boolean;
 export function publicURL(raw: string): URL;
 export function resolvePublic(url: URL, resolve?: RequestOptions["resolve"]): Promise<{address:string;family:number}>;
-export function proxyURL(raw?: string): URL | undefined;
 export function requestURL(raw: string, options?: RequestOptions): Promise<NetworkResponse>;

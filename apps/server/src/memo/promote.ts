@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { KeyedLock, promotedSourceId } from "../platform/route-helpers.js";
 import type { KnowledgeBindingRegistry } from "../knowledge/bindings.js";
 import type { KnowledgeSourceStore } from "../knowledge/sources.js";
 import type { CuratorJob, WikiCuratorService } from "../knowledge/curator-jobs.js";
@@ -20,7 +20,7 @@ export interface PromoteMemoResult {
 }
 
 export function memoSourceId(ownerId: string, operationId: string, memoId: string): string {
-	return `memo:${createHash("sha256").update(`${ownerId}:${operationId}:${memoId}`).digest("hex")}`;
+	return promotedSourceId("memo", ownerId, operationId, memoId);
 }
 
 /** Curator operation ids are capped at 200 chars; keep the memo prefix deterministic. */
@@ -52,7 +52,7 @@ function validateMemoIds(value: unknown): string[] {
  * 每个阶段都可从持久化状态续跑；任何失败都不会留下半冻结的可用状态。
  */
 export class MemoPromoter {
-	private readonly locks = new Map<string, Promise<unknown>>();
+	private readonly locks = new KeyedLock();
 
 	constructor(private readonly deps: {
 		store: Pick<MemoStore, "get" | "promotion" | "reservePromotion" | "recordSource" | "advancePhase" | "setPromotionError" | "recoverable" | "releaseMemos" | "failPromotion" | "adoptJob">;
@@ -70,7 +70,7 @@ export class MemoPromoter {
 		const task = typeof input.task === "string" ? input.task.trim() : "";
 		if (!bindingId || bindingId.length > 200) throw new MemoError("invalid_input", "请选择目标知识库");
 		if (!task || task.length > 20_000) throw new MemoError("invalid_input", "请填写整理要求");
-		return this.serialize(`${ownerId}:${operationId}`, async () => {
+		return this.locks.run(`${ownerId}:${operationId}`, async () => {
 			const existing = this.deps.store.promotion(ownerId, operationId);
 			if (existing) {
 				// 先确认持久化 attempt 自身一致，再核对本次载荷；不重新读取可变正文。
@@ -100,7 +100,7 @@ export class MemoPromoter {
 		const results: Array<{ operationId: string; ok: boolean }> = [];
 		for (const { ownerId, promotion } of this.deps.store.recoverable()) {
 			try {
-				await this.serialize(`${ownerId}:${promotion.operationId}`, async () => {
+				await this.locks.run(`${ownerId}:${promotion.operationId}`, async () => {
 					const current = this.deps.store.promotion(ownerId, promotion.operationId);
 					if (current) await this.continueAttempt(ownerId, current, true);
 				});
@@ -112,18 +112,6 @@ export class MemoPromoter {
 			}
 		}
 		return results;
-	}
-
-	private async serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
-		const previous = this.locks.get(key);
-		if (previous) await previous.catch(() => undefined);
-		const promise = action();
-		this.locks.set(key, promise);
-		try {
-			return await promise;
-		} finally {
-			if (this.locks.get(key) === promise) this.locks.delete(key);
-		}
 	}
 
 	private async continueAttempt(ownerId: string, promotion: MemoPromotion, replayed: boolean): Promise<PromoteMemoResult> {

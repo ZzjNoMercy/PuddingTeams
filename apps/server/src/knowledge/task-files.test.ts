@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -55,4 +56,49 @@ test("提交后封存，编辑要求唯一匹配，证据可重读", async () =>
 	await workspace.seal();
 	await assert.rejects(workspace.write("library/edit.md", "late"), (error: unknown) => error instanceof TaskWorkspaceError && error.code === "sealed");
 	assert.equal((await workspace.evidence()).length >= 2, true);
+});
+
+test("scanPages 跳过未改动基线：超过 100 篇基线只改 1 篇时只收集变更页", async () => {
+	const workspace = await createWorkspace();
+	const baseline: Record<string, { hash: string; length: number }> = {};
+	const { createHash } = await import("node:crypto");
+	for (let i = 0; i < 120; i++) {
+		const rel = `notes/n-${String(i).padStart(3, "0")}.md`;
+		const text = `# Note ${i}\ncontent\n`;
+		await workspace.hostWrite(`library/${rel}`, text, 0o644);
+		baseline[rel] = { hash: createHash("sha256").update(text).digest("hex"), length: text.trim().length };
+	}
+	await workspace.markReady(baseline);
+	assert.deepEqual(await workspace.scanPages(), []);
+	await workspace.edit("library/notes/n-042.md", "content", "updated");
+	assert.deepEqual((await workspace.scanPages()).map((page) => page.path), ["notes/n-042.md"]);
+	assert.deepEqual((await workspace.list(".", "n-042")).map((entry) => entry.path), ["notes/n-042.md"]);
+});
+
+test("整页覆写防缩水护栏：拦截意外截断，放行 edit 与显式 allowShrink", async () => {
+	const workspace = await createWorkspace();
+	const longText = `# 长笔记\n${"这是一段完整的正文内容。".repeat(60)}\n`;
+	await workspace.write("library/long.md", longText);
+	await assert.rejects(
+		workspace.write("library/long.md", "# 长笔记\n...其余略...\n"),
+		(error: unknown) => error instanceof TaskWorkspaceError && error.code === "shrink_blocked",
+	);
+	await workspace.edit("library/long.md", "这是一段完整的正文内容。".repeat(50), "已精简。");
+	await workspace.write("library/long.md", "# 短版\n", { allowShrink: true });
+	assert.equal((await workspace.read("library/long.md")).content, "# 短版\n");
+});
+
+test("TaskWorkspace.discard 可丢弃新建草稿，但拒绝删除正式库基线页", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pt-task-discard-"));
+	const workspace = new TaskWorkspace(root);
+	await workspace.hostWrite("library/base.md", "# 正式页\n", 0o644);
+	await workspace.markReady({ "base.md": { hash: createHash("sha256").update("# 正式页\n").digest("hex"), length: 5 } });
+	await workspace.write("library/wrong/draft.md", "# 误写路径\n");
+	assert.deepEqual((await workspace.scanPages()).map((p) => p.path), ["wrong/draft.md"]);
+	await workspace.discard("library/wrong/draft.md");
+	assert.deepEqual(await workspace.scanPages(), []);
+	await assert.rejects(
+		workspace.discard("library/base.md"),
+		(error: unknown) => error instanceof TaskWorkspaceError && error.code === "read_only",
+	);
 });

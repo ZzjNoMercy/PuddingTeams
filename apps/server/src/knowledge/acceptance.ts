@@ -1,15 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { AcceptedNoteVersion } from "./contracts.js";
-import { isControlDocument } from "./note-paths.js";
+import { DomainError } from "../platform/domain-error.js";
+import { isControlDocument, type AcceptedNoteVersion } from "./contracts.js";
 import type { KnowledgeHistoryStore, NoteHistoryEvent } from "./history-store.js";
 
-export class KnowledgeAcceptanceError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found" | "stale_revision", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeAcceptanceError extends DomainError<"invalid_input" | "not_found" | "stale_revision"> {}
 
 /** 账本条目在 wire 合约之外附带平台缓存的相对路径与标题（跳转/索引用）。 */
 export interface StoredAcceptedNoteVersion extends AcceptedNoteVersion {
@@ -372,24 +368,6 @@ export class KnowledgeAcceptanceStore {
 			// Projection failures leave the outbox for startup/query repair.
 			await this.flushLedgerHistory(bindingId, ledger).catch(() => undefined);
 			return { acceptanceRevision: ledger.acceptanceRevision, adopted };
-		});
-	}
-
-	/** 内部用：按键移除条目并推进修订号（索引缓存随之失效）。 */
-	async removeEntries(bindingId: string, identityKeys: string[]): Promise<void> {
-		await this.serial(bindingId, async () => {
-			const ledger = await this.load(bindingId);
-			let changed = false;
-			for (const key of identityKeys) {
-				if (key in ledger.entries) {
-					delete ledger.entries[key];
-					changed = true;
-				}
-			}
-			if (changed) {
-				ledger.acceptanceRevision += 1;
-				await this.save(bindingId, ledger);
-			}
 		});
 	}
 }

@@ -1,17 +1,16 @@
 import { registerPiWorkerFixture, registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:net';
-import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { createInstalledHarness, waitUntil } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-direct-background-activity.mjs /absolute/path/to/puddingteams');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-direct-activity-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
+const { cli, home, port, base, ok, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-direct-activity-',
+  usage: 'node scripts/verify-installed-direct-background-activity.mjs /absolute/path/to/puddingteams',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+  timeoutMs: 20_000,
+  idempotency: (_method, route, body) => route.endsWith('/messages') || (route === '/api/rooms' && body?.type === 'group'),
+});
 const worker = path.join(home, 'worker.sh');
 await writeFile(worker, `#!/bin/sh
 if [ "$2" != run ]; then exit 2; fi
@@ -21,17 +20,7 @@ until [ -f '${home}/release-worker' ]; do /bin/sleep 0.1; done
 printf '%s\\n' '{"status":"completed","run_id":"fixture-direct-run","session_id":"fixture-worker-session","final_response":"后台 Worker 已完成"}'
 `);
 await chmod(worker, 0o700);
-const reserve = createServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-  const response = await fetch(base + route, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(route.endsWith('/messages') || (route === '/api/rooms' && body?.type === 'group') ? { 'idempotency-key': randomUUID() } : {}) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body) => { const result = await request(method, route, body); assert.equal(result.status, 200, `${method} ${route}: ${JSON.stringify(result.body)}`); return result.body; };
-const waitFor = async (fn, label) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { const value = await fn(); if (value) return value; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(`timeout waiting for ${label}`); };
+const waitFor = (fn, label) => waitUntil(fn, { timeoutMs: 15_000, message: `timeout waiting for ${label}` });
 const rooms = async () => (await ok('GET', '/api/rooms')).rooms;
 const roomOf = (list, id) => { const room = list.find((item) => item.id === id); assert.ok(room); return room; };
 const connectSession = async (sessionId) => {
@@ -44,13 +33,11 @@ const connectSession = async (sessionId) => {
 const closeSession = async ({ socket }) => {
   if (socket.readyState === WebSocket.OPEN) await new Promise((resolve) => { socket.onclose = resolve; socket.close(); });
 };
-let started = false;
 let live;
 let gap;
 let reconnected;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   await registerPuddingClawFixture(base);
   await registerPiWorkerFixture(base);
   const agent = (await ok('GET', '/api/agents')).agents.find((item) => item.name === 'puddingclaw');
@@ -106,10 +93,8 @@ try {
   reconnected = undefined;
   await closeSession(live);
   live = undefined;
-  await run(cli, ['stop'], { env, timeout: 20_000 });
-  started = false;
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await stop();
+  await start();
   const cold = roomOf(await rooms(), direct.id);
   assert.equal(cold.activityRevision, completed.activityRevision);
   assert.equal(cold.activitySessionId, originalSession);
@@ -125,5 +110,5 @@ try {
   if (gap) await closeSession(gap).catch(() => {});
   if (reconnected) await closeSession(reconnected).catch(() => {});
   await writeFile(path.join(home, 'release-worker'), 'go\n').catch(() => {});
-  if (started) await run(cli, ['stop'], { env, timeout: 20_000 }).catch(() => {});
+  await stop();
 }

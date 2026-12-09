@@ -7,7 +7,6 @@ import { WorkStateConflictError, WorkStateOperationConflictError, goalCriterionR
 import type { AgentInvoker } from "../agent-runtime/invoker.js";
 import {
 	ScopedAgentInvoker,
-	delegateToolName,
 	extensionToolName,
 	toolSafeId,
 	type CapabilityRegistration,
@@ -37,15 +36,6 @@ import { settleWorkItemReview } from "../agent-runtime/work-item-settlement.js";
  */
 
 const MAX_RESULT_CHARS = 30_000;
-
-/**
- * How long solo task sync waits for the direct window's manager session to
- * become idle before giving up. sendCustomMessage during streaming degrades
- * to a steer injection (semantics change), so we never force it — 15s covers
- * normal relay runs while keeping the tool result timely; on timeout the
- * result is still returned with `synced: false`.
- */
-const SYNC_IDLE_TIMEOUT_MS = 15_000;
 export const CORE_TOOL_DELEGATION = "delegation";
 
 export const CORE_TOOL_SEARCH = "search_agent_tools";
@@ -1343,25 +1333,6 @@ const DelegateParams = Type.Object(
 type DelegateInput = Static<typeof DelegateParams>;
 
 /**
- * solo 派活的单聊解析：Workspace 是 direct Window 身份的一部分。命中同一
- * worker + Workspace 时恢复既有窗口，否则创建独立窗口；绝不挪用另一个
- * Workspace 的窗口或删除其 Session 历史。
- */
-async function resolveDirectWindowForDelegation(
-	deps: ManagerExtensionDeps,
-	agentName: string,
-	workspaceId: string | undefined,
-	cwd: string,
-): Promise<WindowConfig> {
-	return deps.store.ensureDirectWindow(
-		agentName,
-		workspaceId,
-		(reservedId) => deps.sessions.create(undefined, { type: "direct", members: [agentName], workspaceId, cwd }, reservedId, { ownerAgentId: agentName }),
-		{ cwdSnapshot: cwd, requireEnabledMember: true, rollbackSession: (id) => deps.sessions.remove(id), journalSession: true },
-	);
-}
-
-/**
  * 平台生成的基础 agent-delegation Extension（§10.2）：每个 roster Agent 一个，
  * 只注册稳定的委托工具 `agent_<agentId>__delegate`。工具绑定 agentId，参数里
  * 没有 agent 字段，无法改投其他 Agent；启用状态与成员关系由 AgentInvoker
@@ -1556,105 +1527,5 @@ async function announceToWindow(
 		await deps.sessions.ensureSessionFile(activeSession);
 	} catch {
 		// best-effort：镜像失败不影响派活
-	}
-}
-
-/** Persist the solo manager's own running delegate projection without adding a second card. */
-async function appendManagerRunningProjection(
-	deps: Pick<ManagerExtensionDeps, "sessions">,
-	managerSessionId: string,
-	targetWindowId: string,
-	taskId: string,
-	workerName: string,
-	task: string,
-	extraDetails: Record<string, unknown>,
-): Promise<void> {
-	try {
-		await deps.sessions.appendCustomMessageProjection(managerSessionId, {
-			customType: "pudding:task_assign",
-			content: task,
-			details: {
-				taskId,
-				worker: workerName,
-				windowId: targetWindowId,
-				from: "solo",
-				status: "running",
-				...extraDetails,
-			},
-		});
-	} catch {
-		// Recovery metadata is best-effort and must never fail the worker run.
-	}
-}
-
-/** Mirror the outcome (result / approval card) into the direct window's message stream (§4.4). */
-async function syncToWindow(
-	deps: Pick<ManagerExtensionDeps, "store" | "sessions">,
-	window: WindowConfig,
-	taskId: string,
-	workerName: string,
-	status: string,
-	resultText: string,
-	interaction?: { interactionId: string; kind?: "permission" | "question" | "confirmation"; revision?: number; requests?: unknown[] },
-	/** 额外 details（如本任务 token 消耗 usage），并入结果卡。 */
-	extraDetails?: Record<string, unknown>,
-): Promise<boolean> {
-	try {
-		// Re-read the window: the active session may have moved since the
-		// delegation started.
-		const activeSession = (await deps.store.managerSession(window.id)) ?? window.activeSession;
-		const target = await deps.sessions.open(activeSession);
-		if (!target.isIdle) {
-			await Promise.race([
-				target.waitForIdle(),
-				new Promise<void>((_resolve, reject) =>
-					setTimeout(() => reject(new Error("waitForIdle timeout")), SYNC_IDLE_TIMEOUT_MS),
-				),
-			]);
-		}
-		if (!target.isIdle) return false;
-		// SDK _persist writes nothing until the first assistant message
-		// exists, so on a freshly auto-created window the sync would stay
-		// memory-only (lost on restart, and the fileless session makes
-		// ensureWindowAlive mint replacements). Flush the session file first
-		// so the cards below land on disk.
-		await deps.sessions.ensureSessionFile(activeSession);
-		if (interaction) {
-			// §6.5：等待审批时，把安全投影的审批卡镜像进对方单聊窗口，用户可在
-			// 该窗口直接允许/拒绝（H2：409「去处理」跳转过去后可操作）。
-			await target.sendCustomMessage(
-				{
-					customType: "pudding:interaction_required",
-					content: resultText,
-					display: true,
-					details: {
-						taskId,
-						worker: workerName,
-						windowId: window.id,
-						...(extraDetails ?? {}),
-						interactionId: interaction.interactionId,
-						delegationId: typeof extraDetails?.delegationId === "string" ? extraDetails.delegationId : taskId,
-						status: "pending",
-						revision: interaction.revision,
-						kind: interaction.kind,
-						requests: interaction.requests,
-					},
-				},
-				{ triggerTurn: false },
-			);
-			return true;
-		}
-		await target.sendCustomMessage(
-			{
-				customType: "pudding:task_result",
-				content: resultText,
-				display: true,
-				details: { taskId, worker: workerName, status, windowId: window.id, ...(extraDetails ?? {}) },
-			},
-			{ triggerTurn: false },
-		);
-		return true;
-	} catch {
-		return false;
 	}
 }

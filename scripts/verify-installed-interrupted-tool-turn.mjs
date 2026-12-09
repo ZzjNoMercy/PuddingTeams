@@ -1,22 +1,21 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { closeServer, createInstalledHarness, execFileAsync, listenServer, waitUntil } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-const mode = process.argv[3] ?? 'after-tool';
-if (!cli || !path.isAbsolute(cli) || !['after-tool', 'during-tool'].includes(mode)) throw new Error('Usage: node scripts/verify-installed-interrupted-tool-turn.mjs /absolute/path/to/puddingteams [after-tool|during-tool]');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-interrupted-tool-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
+const { cli, mode, home, port, ok, start, stop, markStopped } = await createInstalledHarness({
+  prefix: 'puddingteams-interrupted-tool-',
+  usage: 'node scripts/verify-installed-interrupted-tool-turn.mjs /absolute/path/to/puddingteams [after-tool|during-tool]',
+  modes: ['after-tool', 'during-tool'],
+  defaultMode: 'after-tool',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+});
 const sockets = new Set();
 const content = '请读取项目 README，随后总结';
 const key = 'tool-turn-crash-0001';
 const readPath = mode === 'during-tool' ? path.join(home, 'blocked-read.fifo') : path.resolve(import.meta.dirname, '../README.md');
-if (mode === 'during-tool') await run('/usr/bin/mkfifo', [readPath]);
+if (mode === 'during-tool') await execFileAsync('/usr/bin/mkfifo', [readPath]);
 let phase = 'initial';
 let toolRequests = 0;
 let continuationRequests = 0;
@@ -53,25 +52,12 @@ const model = createHttpServer(async (req, res) => {
   res.end('data: [DONE]\n\n');
 });
 model.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-await new Promise((resolve, reject) => { model.once('error', reject); model.listen(0, '127.0.0.1', resolve); });
-const modelPort = model.address().port;
-const reserve = createTcpServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body, headers = {}) => {
-  const response = await fetch(base + route, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body, headers) => { const result = await request(method, route, body, headers); assert.equal(result.status, 200, JSON.stringify(result.body)); return result.body; };
-const waitFor = async (fn, label) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { const value = await fn(); if (value) return value; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(`timeout waiting for ${label}`); };
-let started = false;
+const modelPort = await listenServer(model);
+const waitFor = (fn, label) => waitUntil(fn, { timeoutMs: 15_000, message: `timeout waiting for ${label}` });
 let ws;
 const frames = [];
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   const catalog = await ok('GET', '/api/providers/custom');
   await ok('PUT', '/api/providers/custom/fixture', { expectedRevision: catalog.revision, name: 'Local Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', models: [{ id: 'fixture-model' }] });
   await ok('POST', '/api/providers/fixture/key', { apiKey: 'fixture-only' });
@@ -99,12 +85,11 @@ try {
   }
   const pid = JSON.parse(await readFile(path.join(home, 'run', 'server.pid'), 'utf8')).pid;
   process.kill(pid, 'SIGKILL');
-  started = false;
+  markStopped();
   await new Promise((resolve) => setTimeout(resolve, 200));
   const requestsBeforeRestart = modelRequests;
   phase = 'restart';
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   phase = 'cold_read';
   const cold = await ok('GET', `/api/sessions/${sessionId}/messages`);
   phase = 'replay';
@@ -134,7 +119,7 @@ try {
   console.log(JSON.stringify({ home, cli, mode, sessionId, readToolAvailable, toolRequests, continuationRequests, modelRequests, requestsBeforeRestart, liveRunning: live.running, coldRunning: cold.running, coldUnfinishedAssistantTurn: cold.unfinishedAssistantTurn, coldToolResults: results.length, replayAccepted: replay.accepted, phase }, null, 2));
 } finally {
   ws?.close();
-  if (started) await run(cli, ['stop'], { env, timeout: 20_000 }).catch(() => undefined);
+  await stop();
   for (const socket of sockets) socket.destroy();
-  await new Promise((resolve) => model.close(resolve));
+  await closeServer(model);
 }

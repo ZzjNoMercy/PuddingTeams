@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { KnowledgeBindingRegistry } from "./bindings.js";
 import { parseNoteFrontmatterFields, type KnowledgeAcceptanceStore } from "./acceptance.js";
 import type { KnowledgeObjectStore } from "./objects.js";
@@ -7,11 +9,11 @@ import { KnowledgeSearchIndex, type IndexedNote } from "./search-index.js";
 import { resolveEffectiveSchema } from "./schema-impact.js";
 import { parseNoteLinks, resolveMarkdownLinkTarget, resolveWikiLink } from "./links.js";
 import type { TeamsSchemaPreset } from "./schema-presets.js";
-import { contactAvatarAsset, resolveContactAvatar, withContactAvatar } from "./contact-avatar.js";
-import { relativeImagePath } from "./image-publication.js";
-import { writeKnowledgeNote } from "./note-write.js";
+import { hashBufferSha256 } from "./hashing.js";
+import type { KnowledgeImageAsset } from "./assets.js";
+import { actualImageMediaType, imageAssetPath, relativeImagePath } from "./image-publication.js";
+import { NoteWriteError, writeKnowledgeNote } from "./note-write.js";
 import { readContactAvatarOption } from "../contact-avatar-defaults.js";
-import { imageAssetPath } from "./image-publication.js";
 
 export interface ContactSource { path: string; title: string; contentHash: string; anchor?: string }
 export interface ContactAffiliation { org: ContactSource; role: string; status: "current" | "former" | null; startDate: string | null; endDate: string | null; source: ContactSource }
@@ -26,9 +28,7 @@ export interface ContactParticipant { id: string; name: string; isSelf?: boolean
 export interface ContactInteraction { id: string; title: string; status: "done" | "planned" | "cancelled" | "unknown"; occurredAt: string | null; location: string; kind: string; summary: string; participants: ContactParticipant[]; source: ContactSource }
 export interface ContactDirectRelation { from: string; to: string; kind: string; label: string; source: ContactSource; snippet: string }
 export interface ContactGraphEvidence { edge: ContactGraphEdge; interactions: ContactInteraction[]; relations: ContactDirectRelation[] }
-export class ContactsError extends Error {
- constructor(readonly code: "invalid_input" | "not_found" | "revision_conflict" | "context_unavailable", message: string) { super(message); }
-}
+export class ContactsError extends DomainError<"invalid_input" | "not_found" | "revision_conflict" | "context_unavailable"> {}
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const texts = (value: unknown): string[] => Array.isArray(value) ? value.map(text).filter(Boolean) : text(value) ? [text(value)] : [];
 const sourceOf = (note: IndexedNote, anchor?: string): ContactSource => ({ path: note.path, title: note.title, contentHash: note.contentHash, ...(anchor ? { anchor } : {}) });
@@ -222,4 +222,41 @@ export class ContactsProjection {
   await view.assertCurrent();
   return { ...allowed, content };
  }
+}
+
+const MAX_CONTACT_AVATAR_BYTES = 2 * 1024 * 1024;
+export function contactAvatarAsset(notePath: string, encoded: unknown): KnowledgeImageAsset {
+ if (typeof encoded !== "string" || !encoded || encoded.length > Math.ceil(MAX_CONTACT_AVATAR_BYTES / 3) * 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+  throw new NoteWriteError("invalid_input", "请选择 2 MB 以内的 JPG、PNG 或 WebP 图片");
+ }
+ const bytes = Buffer.from(encoded, "base64"), type = actualImageMediaType(bytes);
+ if (bytes.length > MAX_CONTACT_AVATAR_BYTES) throw new NoteWriteError("too_large", "头像不能超过 2 MB");
+ if (!type || !["image/png", "image/jpeg", "image/webp"].includes(type)) throw new NoteWriteError("invalid_input", "请选择 JPG、PNG 或 WebP 图片");
+ return { path: imageAssetPath(hashBufferSha256(bytes), type, notePath.startsWith("wiki/") ? "wiki/" : ""), bytes };
+}
+
+/** Edit one top-level field without reserializing the user's Markdown or other metadata. */
+export function withContactAvatar(content: string, reference: string | null): string {
+ const match = /^(---\r?\n)([\s\S]*?)(^---[ \t]*\r?$)/m.exec(content);
+ if (!match || match.index !== 0) throw new NoteWriteError("invalid_input", "人物笔记缺少有效的基本信息，请先在知识库中编辑");
+ const newline = match[1]!.includes("\r") ? "\r\n" : "\n";
+ const lines = match[2]!.split(/\r?\n/), kept: string[] = [];
+ let skipping = false;
+ for (const line of lines) {
+  if (/^(?:avatar|"avatar"|'avatar')\s*:/.test(line)) { skipping = true; continue; }
+  if (skipping && /^(?:\s+\S|\s*$)/.test(line)) continue;
+  skipping = false; kept.push(line);
+ }
+ while (kept.at(-1) === "") kept.pop();
+ if (reference !== null) kept.push(`avatar: ${reference}`);
+ return `${match[1]}${kept.join(newline)}${newline}${content.slice(match[1]!.length + match[2]!.length)}`;
+}
+
+export function resolveContactAvatar(notePath: string, reference: unknown): string | undefined {
+ if (typeof reference !== "string" || !reference || /^[A-Za-z][A-Za-z0-9+.-]*:|^\//.test(reference) || /[\\\u0000-\u001f?#]/.test(reference)) return;
+ let decoded: string; try { decoded = decodeURIComponent(reference); } catch { return; }
+ if (/^[A-Za-z][A-Za-z0-9+.-]*:|^\//.test(decoded) || /[\\\u0000-\u001f?#]/.test(decoded)) return;
+ const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(notePath), decoded));
+ if (resolved.split("/").some(part => !part || part.startsWith(".")) || !/\.(?:png|jpe?g|webp)$/i.test(resolved)) return;
+ return resolved;
 }

@@ -55,12 +55,13 @@ function validateConfig(raw: unknown): WebConfig {
   if(!value.providers||Object.keys(value.providers).some(p=>!PROVIDERS.includes(p as ProviderId))) throw new Error("供应商配置无效");
   for(const p of PROVIDERS) {
     const entry=value.providers[p];
-    const fields=p==="tavily"?["enabled","model","searchDepth"]:p==="grok"?["enabled","model","webEnabled","xEnabled"]:["enabled","model"];
+    const fields=p==="tavily"?["enabled","model","searchDepth"]:p==="grok"?["enabled","model","webEnabled","xEnabled"]:["enabled"];
     if(!entry||typeof entry.enabled!=="boolean") throw new Error(`${p} 配置无效`);
     if(Object.keys(entry).some(k=>!fields.includes(k))) throw new Error(`${p} 未知配置字段`);
-    // DeepSeek 走自研 Search 裸 API，无需模型；保留接受 model 字段（忽略）以免旧配置不可读。
-    if(entry.model!==undefined&&(typeof entry.model!=="string"||entry.model.length>120||/[\r\n]/.test(entry.model))) throw new Error(`${p} 配置无效`);
-    if(p!=="tavily"&&p!=="deepseek"&&(typeof entry.model!=="string"||!entry.model.trim())) throw new Error(`${p} 模型不能为空`);
+    if(p!=="deepseek"){
+      if(entry.model!==undefined&&(typeof entry.model!=="string"||entry.model.length>120||/[\r\n]/.test(entry.model))) throw new Error(`${p} 配置无效`);
+      if(p!=="tavily"&&(typeof entry.model!=="string"||!entry.model.trim())) throw new Error(`${p} 模型不能为空`);
+    }
     if(p==="tavily"&&!["basic","advanced"].includes(entry.searchDepth??"")) throw new Error("Tavily 搜索深度无效");
     if(p==="grok"&&(typeof entry.webEnabled!=="boolean"||typeof entry.xEnabled!=="boolean")) throw new Error("Grok 工具开关无效");
     config.providers[p]=p==="deepseek"?{enabled:entry.enabled}:{...entry,model:(entry.model??"").trim()};
@@ -76,10 +77,7 @@ export class WebResearchSettings {
     const raw=(await this.credentials.getSecrets("platform"))["STATE"];
     if(!raw) return {revision:0,config:structuredClone(DEFAULT_CONFIG),keys:{},tests:{},grants:{}};
     const value=JSON.parse(raw) as StoredState;
-    // 旧快照可能缺少后增的配置键：读取时以默认值补齐，PUT 仍走严格校验。
-    const defaults=structuredClone(DEFAULT_CONFIG);
-    const merged={...defaults,...value.config,providers:{...defaults.providers,...value.config?.providers}};
-    return {...value,grants:value.grants ?? {},config:validateConfig(merged)};
+    return {...value,grants:value.grants ?? {},config:validateConfig(value.config)};
   }
   async state():Promise<StoredState> {
     await this.queue;
@@ -185,18 +183,6 @@ export class WebResearchSettings {
     if (changed) this.access?.onAccessChanged?.();
     return this.view();
   }
-  async test(provider:ProviderId,signal?:AbortSignal) {
-    const state=await this.state();const hash=fingerprint(state,provider);
-    let test:ProviderTest;
-    try {const result=await testProvider(provider,state,signal,this.transport);test={status:"ready",checkedAt:new Date().toISOString(),message:`真实搜索成功，返回 ${result.sources.length} 条来源`,fingerprint:hash};}
-    catch(error) {test={status:"error",checkedAt:new Date().toISOString(),message:error instanceof Error?error.message:"搜索测试失败",fingerprint:hash};}
-    await this.serialize(async()=>{
-      const current=await this.stored();if(current.revision!==state.revision) throw new WebSettingsConflict("测试期间联网设置已变化，请重新测试");
-      current.tests[provider]=test;current.revision++;
-      await this.credentials.setSecrets("platform",{STATE:JSON.stringify(current)});
-    });
-    return this.view();
-  }
   private async allowed(targetId: string, state: StoredState): Promise<WebResearchGrant> {
     const target = (await this.access?.targets() ?? []).find(target => target.id === targetId);
     const grant = state.grants[targetId];
@@ -238,13 +224,6 @@ export function registerWebResearchSettingsRoutes(app:FastifyInstance,settings:W
       if (!req.body || Object.keys(req.body).some(key => !["expectedRevision", "grant"].includes(key))) throw new Error("请求配置无效");
       return await settings.saveGrant(req.params.agentId, req.body);
     } catch (error) { return reply.code(error instanceof WebSettingsConflict ? 409 : 400).send({error: error instanceof Error ? error.message : "授权保存失败"}); }
-  });
-  app.post<{Params:{provider:ProviderId}}>("/api/settings/web-research/:provider/test",async(req,reply)=>{
-    if(!PROVIDERS.includes(req.params.provider)) return reply.code(400).send({error:"未知供应商"});
-    const controller=new AbortController();
-    const aborted=()=>controller.abort();req.raw.once("aborted",aborted);
-    try{return await settings.test(req.params.provider,controller.signal);}catch(error){return reply.code(error instanceof WebSettingsConflict?409:400).send({error:error instanceof Error?error.message:"测试失败"});}
-    finally {req.raw.off("aborted",aborted);}
   });
   app.post<{Params:{provider:ProviderId};Body:SaveInput}>("/api/settings/web-research/:provider/test-and-save",async(req,reply)=>{
     if (!PROVIDERS.includes(req.params.provider)) return reply.code(400).send({error:"未知供应商"});

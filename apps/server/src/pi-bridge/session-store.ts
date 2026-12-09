@@ -1,8 +1,9 @@
 import path from "node:path";
 import type { ConversationSnapshot } from "../store/conversation-snapshots.js";
 import { randomUUID } from "node:crypto";
-import { piSessionOwner, piSessionResourceLoader } from "./pi-session-factory.js";
 import { sessionActivity, type ActivityState, type SessionActivity } from "./session-activity.js";
+import { appendPiPrompts, piResourceLoaderOptions } from "./pi-resources.js";
+import type { WorkspaceResourceAccess } from "../store/workspaces.js";
 import { SessionReadService, SESSION_READ_WORKER_HINT } from "./session-read.js";
 import { projectDelegationResult, delegationStatus } from "../agent-runtime/delegation-result-projection.js";
 import type { NativeToolExecution } from "./native-tool-execution.js";
@@ -30,7 +31,7 @@ import {
 import { readFile, realpath, unlink, mkdir, rename, rm, open as openFile } from "node:fs/promises";
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { agentRunConfigRevision, agentDisplayName, MANAGER_AGENT_NAME } from "../store/teams.js";
-import type { PiManagerSettings, PiResourceConfig, TeamsStore } from "../store/teams.js";
+import type { AgentConfig, PiManagerSettings, PiResourceConfig, TeamsStore } from "../store/teams.js";
 import type { WorkStateStore } from "../store/work-state.js";
 import type { AgentInvoker } from "../agent-runtime/invoker.js";
 import type { DelegationRecord } from "../agent-runtime/delegation-store.js";
@@ -52,7 +53,6 @@ import {
 } from "./agent-extensions.js";
 import { managerHumanWait } from "./manager-human-wait.js";
 import { sharedModelRuntime } from "./model-runtime.js";
-import { appendPiPrompts, piResourceLoaderOptions } from "./pi-resources.js";
 import {
 	buildCompletionReviewPrompt,
 	COMPLETION_REVIEWER_SYSTEM_PROMPT,
@@ -76,6 +76,46 @@ import {
 } from "./code-search.js";
 import type { McpServerStore } from "../store/mcp-servers.js";
 import { buildManagedMcpExtension } from "./mcp-runtime.js";
+
+function piSessionOwner(agent: AgentConfig | undefined) {
+	const manager = Boolean(agent?.pinned);
+	const nativePi = manager || agent?.connector?.connectorId === "pi";
+	const restricted = agent?.builtinId === "wiki";
+	const config = agent?.connector?.config ?? {};
+	const settings: PiManagerSettings = manager ? agent?.manager ?? {} : nativePi ? {
+		model: typeof config.model === "string" ? config.model : undefined,
+		thinkingLevel: config.thinkingLevel as PiManagerSettings["thinkingLevel"],
+		builtinTools: !restricted && config.builtinTools !== false,
+		noExtensions: restricted || config.noExtensions === true,
+		codeSearch: agent?.codeSearch === "inherit" ? "builtin" : agent?.codeSearch,
+	} : { builtinTools: false, noExtensions: true };
+	const provider = nativePi ? { id: "pi-native", busyInput: ["followUp", "steer"], snapshotImport: manager ? undefined : { formatVersion: 1 as const } } : undefined;
+	return { provider, agent, role: manager ? "manager" as const : "worker" as const, nativePi, restricted, settings, resources: nativePi ? agent?.piResources : undefined };
+}
+
+/** All host decisions are explicit; this factory never discovers a Manager. */
+async function piSessionResourceLoader(input: {
+	cwd: string; settings?: PiManagerSettings; resources?: PiResourceConfig;
+	workspaceAccess?: WorkspaceResourceAccess; factories: InlineExtension[]; guidance?: string; restricted?: boolean;
+}) {
+	const agentDir = getAgentDir();
+	const loader = new DefaultResourceLoader({
+		cwd: input.cwd, agentDir, settingsManager: SettingsManager.create(input.cwd, agentDir),
+		...piResourceLoaderOptions(input.resources, input.cwd, agentDir, input.workspaceAccess),
+		extensionFactories: input.factories,
+		...(input.settings?.noExtensions ? { noExtensions: true } : {}),
+		...(input.restricted ? {
+			noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true,
+			settingsManager: SettingsManager.inMemory(), additionalSkillPaths: [], additionalPromptTemplatePaths: [],
+			agentsFilesOverride: () => ({ agentsFiles: [] }), skillsOverride: () => ({ skills: [], diagnostics: [] }),
+			promptsOverride: () => ({ prompts: [], diagnostics: [] }), systemPromptOverride: () => undefined,
+		} : {}),
+		extensionsOverride: stripUnmanagedPiFff,
+		appendSystemPromptOverride: (base) => input.restricted ? [input.guidance ?? ""] : appendPiPrompts(base, input.resources, input.guidance),
+	});
+	await loader.reload();
+	return loader;
+}
 
 export interface SessionSummary {
  ownerAgentId?: string; sourceSnapshotId?: string; leafEntryId?: string;
@@ -432,10 +472,6 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 		return (await this.teamsStore?.getManager())?.manager;
 	}
 
-	private async managerResources(): Promise<PiResourceConfig | undefined> {
-		return (await this.teamsStore?.getManager())?.piResources;
-	}
-
  private async sessionOwner(id: string, birth?: ManagerWindowContext, explicitOwnerAgentId?: string) {
   const ref = await this.teamsStore?.sessionRef?.(id);
   if (explicitOwnerAgentId) {
@@ -605,6 +641,12 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 		const sessionRead = !owner.restricted && owner.nativePi && owner.agent?.enabled !== false && this.teamsStore;
 		if (sessionRead) factories.push(this.sessionReadService().chatExtension(getSessionId, owner.role));
 		if (sessionRead && owner.role === "worker") guidance = [guidance, SESSION_READ_WORKER_HINT].filter(Boolean).join("\n");
+		if (ctx?.type === "group" && owner.role === "worker") {
+			const identity = owner.agent?.displayName?.trim() || owner.agent?.name || "Worker";
+			const agentId = owner.agent?.name ?? "worker";
+			const groupBoundaryHint = `【群聊身份与工具边界】你在群聊中作为 ${identity}（${agentId}）独立工作。公共历史中其他成员提及的工具、插件或能力仅属于他们各自，与你无关；你只能调用自己当前实际挂载的工具，禁止假设、模仿或尝试调用他人提到的工具。`;
+			guidance = [guidance, groupBoundaryHint].filter(Boolean).join("\n");
+		}
 		if (owner.agent?.enabled !== false && owner.nativePi && this.webResearchExtension && (owner.role === "worker" || !ctx || ctx.type === "solo")) factories.push(this.webResearchExtension(owner.agent?.name ?? "manager", owner.role === "manager" ? { exposure: "deferred" } : undefined));
 		if (owner.role === "manager" && this.calendarExtension && (!ctx || ctx.type !== "direct")) factories.push(this.calendarExtension(getSessionId, { exposure: "deferred" }));
 		// 信任门（§7.2/§6.3）：服务端按窗口 workspaceId 计算三类放行，
@@ -1351,6 +1393,15 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 		return summaries;
 	}
 
+	/** 只读读取会话分支（不触发 MCP/Extension 装配，也不受 retired binding 限制；供房间过程抽屉切片使用）。 */
+	async readBranchReadOnly(id: string): Promise<ReturnType<SessionManager["getBranch"]>> {
+		const active = this.active.get(id);
+		if (active) return [...active.sessionManager.getBranch()];
+		const info = (await SessionManager.listAll(this.sessionDir)).find((s) => s.id === id);
+		if (!info) throw new Error(`Session not found: ${id}`);
+		return [...SessionManager.open(info.path, this.sessionDir).getBranch()];
+	}
+
 	/** 存活会话的当前模型 ref。 */
 	private static modelRefOf(session: AgentSession): string | undefined {
 		const model = session.model as PiModel | undefined;
@@ -1648,11 +1699,6 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 			}
 			return { recoveredToolResults: results, runningToolCallIds: [...running] };
 		});
-	}
-
-	/** Compatibility helper for callers that only need terminal overlays. */
-	async recoverTerminalToolResults(id: string): Promise<RecoveredToolResult[]> {
-		return (await this.recoverToolCallState(id)).recoveredToolResults;
 	}
 
 	/**
@@ -1996,19 +2042,40 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 		return {};
 	}
 
+	private verifyPersistedEntry(
+		sessionFile: string,
+		predicate: (entry: Record<string, unknown>) => boolean,
+		errorMessage: string,
+		fsync = true,
+	): void {
+		const check = () => readFileSync(sessionFile, "utf8").split("\n").some((line) => {
+			if (!line) return false;
+			try { return predicate(JSON.parse(line) as Record<string, unknown>); }
+			catch { return false; }
+		});
+		let persisted = false;
+		if (fsync) {
+			const descriptor = openSync(sessionFile, "r");
+			try { fsyncSync(descriptor); persisted = check(); }
+			finally { closeSync(descriptor); }
+		} else {
+			persisted = check();
+		}
+		if (!persisted) throw new Error(errorMessage);
+	}
+
+	private async withParkedDispose<T>(id: string, fn: () => Promise<T>): Promise<T> {
+		const parked = Boolean((await this.teamsStore?.contextForSession(id))?.active === false);
+		try { return await fn(); }
+		finally { if (parked) await this.dispose(id); }
+	}
+
 	async setWorkerRuntimeModel(id: string, settings: import("../agent-runtime/types.js").RuntimeModelSettings): Promise<void> {
 		const session = await this.open(id);
 		await this.ensureSessionFile(id);
 		if (!session.sessionFile || !existsSync(session.sessionFile)) throw new Error("会话文件不可用，不能保存模型设置");
 		const entryId = session.sessionManager.appendCustomEntry("pudding:worker-runtime-model", { ...settings });
-		if (!session.sessionFile) throw new Error("会话设置未落盘");
-		const descriptor = openSync(session.sessionFile, "r");
-		try {
-			fsyncSync(descriptor);
-			if (!readFileSync(session.sessionFile, "utf8").split("\n").some((line) => {
-				try { return (JSON.parse(line) as { id?: string }).id === entryId; } catch { return false; }
-			})) throw new Error("会话设置未落盘");
-		} finally { closeSync(descriptor); }
+		this.verifyPersistedEntry(session.sessionFile, (item) => item.id === entryId, "会话设置未落盘");
 	}
 
 	/** Direct user/assignment cards are admission facts: never swallow or accept a memory-only write. */
@@ -2025,19 +2092,11 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 			item.display !== false && item.customType === message.customType && item.content === message.content &&
 			(item.details as { operationId?: string } | undefined)?.operationId === message.details.operationId);
 		if (!entry || !session.sessionFile) throw new Error("direct 消息卡未写入 Session，不能确认接收");
-		const descriptor = openSync(session.sessionFile, "r");
-		try {
-			fsyncSync(descriptor);
-			const persisted = readFileSync(session.sessionFile, "utf8").split("\n").some((line) => {
-				if (!line) return false;
-				try {
-					const item = JSON.parse(line) as { id?: string; type?: string; display?: boolean; customType?: string; content?: string; details?: { operationId?: string } };
-					return item.id === entry.id && item.type === "custom_message" && item.customType === message.customType &&
-						item.display !== false && item.content === message.content && item.details?.operationId === message.details.operationId;
-				} catch { return false; }
-			});
-			if (!persisted) throw new Error("direct 消息卡未写入 JSONL，不能确认接收");
-		} finally { closeSync(descriptor); }
+		this.verifyPersistedEntry(session.sessionFile, (item) =>
+			item.id === entry.id && item.type === "custom_message" && item.customType === message.customType &&
+			item.display !== false && item.content === message.content &&
+			(item.details as { operationId?: string } | undefined)?.operationId === message.details.operationId,
+		"direct 消息卡未写入 JSONL，不能确认接收");
 	}
 
 	/** Bind a persisted pi user entry to the ordinary-message reservation after admission. */
@@ -2047,14 +2106,9 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 	): Promise<void> {
 		const session = await this.open(id);
 		if (!session.sessionFile) throw new Error("会话记录未落盘，不能写入消息接收凭据");
-		const userPersisted = readFileSync(session.sessionFile, "utf8").split("\n").some((line) => {
-			if (!line) return false;
-			try {
-				const entry = JSON.parse(line) as { id?: string; type?: string; message?: { role?: string } };
-				return entry.id === facts.userEntryId && entry.type === "message" && entry.message?.role === "user";
-			} catch { return false; }
-		});
-		if (!userPersisted) throw new Error("本次 user 未落盘，不能写入消息接收凭据");
+		this.verifyPersistedEntry(session.sessionFile, (entry) =>
+			entry.id === facts.userEntryId && entry.type === "message" && (entry.message as { role?: string } | undefined)?.role === "user",
+		"本次 user 未落盘，不能写入消息接收凭据", false);
 		const priorIds = new Set(session.sessionManager.getBranch().map((entry) => entry.id));
 		this.appendProjectionToSession(session, { customType: "pudding:message_admission", content: "", details: facts });
 		await this.ensureSessionFile(id);
@@ -2062,20 +2116,12 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 			entry.type === "custom_message" && !priorIds.has(entry.id) && entry.customType === "pudding:message_admission" &&
 			(entry.details as { operationId?: string } | undefined)?.operationId === facts.operationId);
 		if (!marker) throw new Error("消息接收凭据未进入会话记录");
-		const descriptor = openSync(session.sessionFile, "r");
-		try {
-			fsyncSync(descriptor);
-			const persisted = readFileSync(session.sessionFile, "utf8").split("\n").some((line) => {
-				if (!line) return false;
-				try {
-					const entry = JSON.parse(line) as { id?: string; type?: string; customType?: string; display?: boolean; details?: typeof facts };
-					return entry.id === marker.id && entry.type === "custom_message" && entry.customType === "pudding:message_admission" &&
-						entry.display === false && entry.details?.operationId === facts.operationId && entry.details.requestHash === facts.requestHash &&
-						entry.details.contextHash === facts.contextHash && entry.details.userEntryId === facts.userEntryId;
-				} catch { return false; }
-			});
-			if (!persisted) throw new Error("消息接收凭据未落盘，不能确认接收");
-		} finally { closeSync(descriptor); }
+		this.verifyPersistedEntry(session.sessionFile, (entry) => {
+			const details = entry.details as typeof facts | undefined;
+			return entry.id === marker.id && entry.type === "custom_message" && entry.customType === "pudding:message_admission" &&
+				entry.display === false && details?.operationId === facts.operationId && details.requestHash === facts.requestHash &&
+				details.contextHash === facts.contextHash && details.userEntryId === facts.userEntryId;
+		}, "消息接收凭据未落盘，不能确认接收");
 	}
 
 	/**
@@ -2182,8 +2228,7 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 				// Preserve a separately-deduped audit fact, but never consume the real
 				// eventId: reactivation must still be able to deliver the actual trigger.
 				const auditEventId = `${eventId}:deferred-audit`;
-				const parked = Boolean((await this.teamsStore?.contextForSession(id))?.active === false);
-				try {
+				await this.withParkedDispose(id, async () => {
 					const session = await this.open(id);
 					if (!this.hasCustomEvent(session, auditEventId)) {
 						await this.deliverCustomMessageUnlocked(id, {
@@ -2192,9 +2237,7 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 						}, { triggerTurn: false });
 						this.deliveredCustomEvents.add(auditEventId);
 					}
-				} finally {
-					if (parked) await this.dispose(id);
-				}
+				});
 				return "deferred";
 			}
 		});
@@ -2206,22 +2249,17 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 		eventId: string,
 		message: { customType: string; content: string; details?: Record<string, unknown> },
 	): Promise<boolean> {
-		return this.serializeCustomEvent(async () => {
-			const parked = Boolean((await this.teamsStore?.contextForSession(id))?.active === false);
-			try {
-				const session = await this.open(id);
-				if (this.hasCustomEvent(session, eventId)) return false;
-				this.appendProjectionToSession(session, {
-					...message,
-					details: { ...(message.details ?? {}), eventId },
-				});
-				await this.ensureSessionFile(id);
-				this.deliveredCustomEvents.add(eventId);
-				return true;
-			} finally {
-				if (parked) await this.dispose(id);
-			}
-		});
+		return this.serializeCustomEvent(() => this.withParkedDispose(id, async () => {
+			const session = await this.open(id);
+			if (this.hasCustomEvent(session, eventId)) return false;
+			this.appendProjectionToSession(session, {
+				...message,
+				details: { ...(message.details ?? {}), eventId },
+			});
+			await this.ensureSessionFile(id);
+			this.deliveredCustomEvents.add(eventId);
+			return true;
+		}));
 	}
 
 	/**
@@ -2464,33 +2502,34 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 		return cleaned.length ? cleaned.slice(0, 24) : undefined;
 	}
 
-	/** A disposable in-memory session shaped purely for title generation. */
-	private titleSession(model: PiModel): Promise<AgentSession> {
+	/** Disposable in-memory session with no tools/extensions (shared by title & reviewer runs). */
+	private async ephemeralSession(model: PiModel, systemPromptOverride: (base: string | undefined) => string): Promise<AgentSession> {
 		const agentDir = getAgentDir();
-		return (async () => {
-			const loader = new DefaultResourceLoader({
-				cwd: this.cwd,
-				agentDir,
-				settingsManager: SettingsManager.create(this.cwd, agentDir),
-				noExtensions: true,
-				noSkills: true,
-				noPromptTemplates: true,
-				noThemes: true,
-				noContextFiles: true,
-				systemPromptOverride: (base) =>
-					`${base ?? ""}\n\n你是对话标题生成器，只输出标题，不做任何解释。`,
-			});
-			await loader.reload();
-			const { session } = await createAgentSession({
-				cwd: this.cwd,
-				sessionManager: SessionManager.inMemory(this.cwd),
-				model,
-				modelRuntime: await this.runtime(),
-				resourceLoader: loader,
-				noTools: "all",
-			});
-			return session;
-		})();
+		const loader = new DefaultResourceLoader({
+			cwd: this.cwd,
+			agentDir,
+			settingsManager: SettingsManager.create(this.cwd, agentDir),
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			systemPromptOverride,
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd: this.cwd,
+			sessionManager: SessionManager.inMemory(this.cwd),
+			model,
+			modelRuntime: await this.runtime(),
+			resourceLoader: loader,
+			noTools: "all",
+		});
+		return session;
+	}
+
+	private titleSession(model: PiModel): Promise<AgentSession> {
+		return this.ephemeralSession(model, (base) => `${base ?? ""}\n\n你是对话标题生成器，只输出标题，不做任何解释。`);
 	}
 
 	/** Reviewer 使用完全空白的只读上下文；唯一输入由 completion snapshot 提供。 */
@@ -2499,30 +2538,7 @@ export class PiSessionStore {	private active = new Map<string, AgentSession>();
 	}
 
 	private reviewerSession(model: PiModel, systemPrompt: string): Promise<AgentSession> {
-		const agentDir = getAgentDir();
-		return (async () => {
-			const loader = new DefaultResourceLoader({
-				cwd: this.cwd,
-				agentDir,
-				settingsManager: SettingsManager.create(this.cwd, agentDir),
-				noExtensions: true,
-				noSkills: true,
-				noPromptTemplates: true,
-				noThemes: true,
-				noContextFiles: true,
-				systemPromptOverride: () => systemPrompt,
-			});
-			await loader.reload();
-			const { session } = await createAgentSession({
-				cwd: this.cwd,
-				sessionManager: SessionManager.inMemory(this.cwd),
-				model,
-				modelRuntime: await this.runtime(),
-				resourceLoader: loader,
-				noTools: "all",
-			});
-			return session;
-		})();
+		return this.ephemeralSession(model, () => systemPrompt);
 	}
 
 	/**

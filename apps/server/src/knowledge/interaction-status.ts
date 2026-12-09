@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DomainError } from "../platform/domain-error.js";
 import type { CalendarEvent } from "./contracts.js";
 import type { KnowledgeBindingRegistry } from "./bindings.js";
 import type { KnowledgeAcceptanceStore } from "./acceptance.js";
@@ -12,9 +13,7 @@ export type CalendarSyncOutcome =
 	| { ok: true; eventId: string; status: CalendarEvent["status"]; changed: boolean }
 	| { ok: false; eventId: string; error: string };
 
-export class InteractionStatusError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found", message: string) { super(message); }
-}
+export class InteractionStatusError extends DomainError<"invalid_input" | "not_found"> {}
 
 /** Structural slice of CalendarService; the concrete wiring lives in index.ts to avoid import cycles. */
 export interface CalendarStatusSync {

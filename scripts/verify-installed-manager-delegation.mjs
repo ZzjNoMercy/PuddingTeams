@@ -1,20 +1,20 @@
 import { registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { createServer, request as httpRequest } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp, readFile, writeFile, chmod, access, readdir } from 'node:fs/promises';
+import { readFile, writeFile, chmod, access, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { closeServer, createInstalledHarness, listenServer, startMockServer, waitForBrowserHold, waitUntil } from './lib/installed-harness.mjs';
 
 // Installed-package protocol rehearsal. All state and both mock peers are isolated.
-const cli = process.argv[2];
-const mode = process.argv[3] ?? 'approve';
-if (!cli || !path.isAbsolute(cli) || !['approve', 'approve-large', 'approve-large-recovery', 'pending-switch', 'browser-pending'].includes(mode)) throw new Error('Usage: node scripts/verify-installed-manager-delegation.mjs /absolute/path/to/puddingteams [approve|pending-switch|browser-pending]');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-manager-chain-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
+const { cli, mode, home, port, base, request, ok, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-manager-chain-',
+  usage: 'node scripts/verify-installed-manager-delegation.mjs /absolute/path/to/puddingteams [approve|pending-switch|browser-pending]',
+  modes: ['approve', 'approve-large', 'approve-large-recovery', 'pending-switch', 'browser-pending'],
+  defaultMode: 'approve',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+  idempotency: (method, route) => method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(route),
+});
 const worker = path.join(home, 'worker.sh');
 await writeFile(worker, `#!/bin/sh
 if [ "$2" = run ]; then
@@ -38,8 +38,7 @@ fi
 await chmod(worker, 0o700);
 let modelCalls = 0;
 const modelTools = [];
-const sockets = new Set();
-const mock = createServer(async (req, res) => {
+const mock = await startMockServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ object: 'list', data: [{ id: 'fixture-model', object: 'model' }] }));
   if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return void res.writeHead(404).end();
   const chunks = [];
@@ -65,21 +64,7 @@ const mock = createServer(async (req, res) => {
   }
   res.end('data: [DONE]\n\n');
 });
-mock.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-await new Promise((resolve, reject) => { mock.once('error', reject); mock.listen(0, '127.0.0.1', resolve); });
-const modelPort = mock.address().port;
-const reserve = createTcpServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body, operationKey) => {
-  const headers = body === undefined ? {} : { 'content-type': 'application/json' };
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(route)) headers['idempotency-key'] = operationKey ?? randomUUID();
-  let response;
-  try { response = await fetch(base + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) }); } catch (error) { throw new Error(`${method} ${route}: ${error}`, { cause: error }); }
-  return { status: response.status, body: await response.json() };
-};
+const modelPort = mock.port;
 const loseResponse = async (route, body, operationKey) => {
   const payload = JSON.stringify(body);
   let confirmUpstream;
@@ -93,32 +78,21 @@ const loseResponse = async (route, body, operationKey) => {
     forwarded.once('error', (error) => { confirmUpstream({ error: error.message }); outgoing.destroy(); });
     incoming.pipe(forwarded);
   });
-  await new Promise((resolve, reject) => { proxy.once('error', reject); proxy.listen(0, '127.0.0.1', resolve); });
+  const proxyPort = await listenServer(proxy);
   try {
     const client = new Promise((resolve) => {
-      const outgoing = httpRequest({ hostname: '127.0.0.1', port: proxy.address().port, path: route, method: 'POST',
+      const outgoing = httpRequest({ hostname: '127.0.0.1', port: proxyPort, path: route, method: 'POST',
         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), 'idempotency-key': operationKey } },
       (response) => { response.resume(); resolve({ unexpectedStatus: response.statusCode }); });
       outgoing.once('error', (error) => resolve({ errorCode: error.code }));
       outgoing.end(payload);
     });
     return { upstreamStatus: await upstreamConfirmed, client: await client };
-  } finally { await new Promise((resolve) => proxy.close(resolve)); }
+  } finally { await closeServer(proxy); }
 };
-const ok = async (method, route, body) => { const result = await request(method, route, body); assert.equal(result.status, 200, `${method} ${route}: ${JSON.stringify(result.body)}`); return result.body; };
-const waitFor = async (fn, label, timeout = 15000) => {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const result = await fn();
-    if (result) return result;
-    await new Promise((resolve) => setTimeout(resolve, 150));
-  }
-  throw new Error(`timeout waiting for ${label}`);
-};
-let started = false;
+const waitFor = (fn, label, timeoutMs = 15_000) => waitUntil(fn, { timeoutMs, intervalMs: 150, message: `timeout waiting for ${label}` });
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-  started = true;
+  await start();
   await registerPuddingClawFixture(base);
   assert.deepEqual((await ok('GET', '/api/rooms/solo/work-index')).works, [], 'first-open search must not invent a work item');
   const rooms = (await ok('GET', '/api/rooms')).rooms;
@@ -149,11 +123,7 @@ try {
   assert.ok(modelTools.some((names) => names.includes('delegation')));
   if (mode === 'browser-pending') {
     console.log(JSON.stringify({ ready: true, home, base, workspaceA: a.id, workspaceB: b.id, managerSession: sessionId, directWindow: direct.id, interaction: interaction.id }, null, 2));
-    await new Promise((resolve) => {
-      process.once('SIGINT', resolve);
-      process.once('SIGTERM', resolve);
-      setTimeout(resolve, 15 * 60_000).unref();
-    });
+    await waitForBrowserHold();
   } else {
   let approved;
   let recoverySnapshot;
@@ -214,8 +184,7 @@ try {
     assert.equal(stale.body.code, 'not_pending');
     await assert.rejects(access(path.join(home, 'worker-respond.json')));
   }
-  await run(cli, ['stop'], { env, timeout: 20000 });
-  started = false;
+  await stop();
   if (mode.includes('recovery')) {
     // Fault snapshot: receipt is sealed but owner JSONL/outbox restore to the pre-delivery boundary.
     await writeFile(recoverySessionFile, recoverySnapshot);
@@ -224,7 +193,7 @@ try {
     for (const delivery of outbox.deliveries) if (delivery.delegationId === interaction.delegationId) { delivery.state = 'pending'; delete delivery.lastError; }
     await writeFile(outboxPath, JSON.stringify(outbox));
   }
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
+  await start();
   if (mode.includes('recovery')) {
     await waitFor(async () => (await ok('GET', `/api/sessions/${sessionId}/messages`)).messages.some(message => message.role === 'assistant' && JSON.stringify(message.content).includes('Manager 收到 Worker 结果')), 'cold recovery wake');
     assert.equal((await readFile(path.join(home, 'worker-dispatches.log'), 'utf8')).split('\n').filter(value => value === 'run').length, 1);
@@ -232,7 +201,6 @@ try {
     const restoredHistory = (await ok('GET', `/api/sessions/${sessionId}/messages`)).messages;
     assert.equal(restoredHistory.filter(message => message.customType === 'pudding:task_result' && message.details?.delegationId === interaction.delegationId).length, 1);
   }
-  started = true;
   const coldRoom = (await ok('GET', `/api/rooms/${solo.id}`)).room;
   const coldHistory = (await ok('GET', `/api/sessions/${sessionId}/messages`)).messages;
   const coldInteraction = (await ok('GET', `/api/interactions/${interaction.id}`)).interaction;
@@ -273,24 +241,20 @@ try {
     assert.equal(directHistory.filter((message) => message.customType === 'pudding:task_assign' && message.details?.operationId === directKey && !message.details?.delegationId).length, 1);
     directDispatches = (await readFile(path.join(home, 'worker-dispatches.log'), 'utf8')).trim().split('\n').length - dispatchesBefore;
     assert.equal(directDispatches, 1);
-    await run(cli, ['stop'], { env, timeout: 20000 });
-    started = false;
-    await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-    started = true;
+    await stop();
+    await start();
     const coldReplay = await request('POST', directRoute, directPayload, directKey);
     assert.equal(coldReplay.status, 200, JSON.stringify(coldReplay.body));
     directColdReplayStatus = coldReplay.status;
     const coldDirectHistory = (await ok('GET', directRoute)).messages;
     assert.equal(coldDirectHistory.filter((message) => message.customType === 'pudding:user_message' && message.details?.operationId === directKey).length, 1);
     assert.equal((await readFile(path.join(home, 'worker-dispatches.log'), 'utf8')).trim().split('\n').length - dispatchesBefore, 1);
-    await run(cli, ['stop'], { env, timeout: 20000 });
-    started = false;
+    await stop();
     const operationFile = path.join(home, 'state', 'message-submission-operations', `${createHash('sha256').update(directKey).digest('hex')}.json`);
     const acceptedRecord = JSON.parse(await readFile(operationFile, 'utf8'));
     assert.equal(acceptedRecord.state, 'accepted');
     await writeFile(operationFile, `${JSON.stringify({ ...acceptedRecord, state: 'reserved' })}\n`);
-    await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-    started = true;
+    await start();
     const recovered = await request('POST', directRoute, directPayload, directKey);
     assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
     directReservedRecoveryStatus = recovered.status;
@@ -301,7 +265,6 @@ try {
   console.log(JSON.stringify({ home, cli, mode, modelCalls, managerSession: sessionId, workspaceA: a.id, workspaceB: b.id, directWindow: direct.id, interaction: interaction.id, wrongWindowStatus: wrong.status, approvedStatus: approved?.outcome.status, inactiveStatus: inactive?.status, inactiveCode: inactive?.body.code, staleStatus: stale?.status, coldInteractionStatus: coldInteraction.status, coldHistoryCount: coldHistory.length, restored: back.restored, directLostResponse, directReplayStatus, directColdReplayStatus, directReservedRecoveryStatus, directDispatches }, null, 2));
   }
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20000 }).catch(() => {});
-  for (const socket of sockets) socket.destroy();
-  await new Promise((resolve) => mock.close(resolve));
+  await stop();
+  await mock.close();
 }

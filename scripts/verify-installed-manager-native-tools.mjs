@@ -1,20 +1,17 @@
 import { registerCodexFixture, registerPiWorkerFixture, registerPuddingClawFixture } from './installed-worker-fixture.mjs';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp, readFile, readdir, writeFile, chmod } from 'node:fs/promises';
+import { readFile, readdir, writeFile, chmod } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { createInstalledHarness, startMockServer, waitUntil } from './lib/installed-harness.mjs';
 
 // 第一阶段安装态验证：Manager 原生工具恢复（write 真实落盘）、
 // NativeExecution 证据台账封存、群聊人数与范围约束、实际委派。
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-manager-native-tools.mjs /absolute/path/to/puddingteams');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-native-tools-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
+const { home, base, request, ok, start, stop } = await createInstalledHarness({
+	prefix: 'puddingteams-native-tools-',
+	usage: 'node scripts/verify-installed-manager-native-tools.mjs /absolute/path/to/puddingteams',
+	pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+	idempotency: (method, route) => method === 'POST' && (/^\/api\/sessions\/[^/]+\/messages$/.test(route) || route === '/api/rooms'),
+});
 const worker = path.join(home, 'native-worker.sh');
 await writeFile(worker, `#!/bin/sh
 printf '%s\\n' invoked >> '${home}/worker-invocations.log'
@@ -22,9 +19,8 @@ printf '%s\\n' invoked >> '${home}/worker-invocations.log'
 printf '%s\\n' '{"status":"completed","session_id":"native-worker-session","run_id":"native-run","final_response":"委派验证完成"}'
 `);
 await chmod(worker, 0o700);
-const sockets = new Set();
 const toolNamesSeen = [];
-const mock = createServer(async (req, res) => {
+const mock = await startMockServer(async (req, res) => {
 	if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return void res.writeHead(404).end();
 	const chunks = [];
 	for await (const chunk of req) chunks.push(chunk);
@@ -53,30 +49,8 @@ const mock = createServer(async (req, res) => {
 	}
 	res.end('data: [DONE]\n\n');
 });
-mock.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-await new Promise((resolve, reject) => { mock.once('error', reject); mock.listen(0, '127.0.0.1', resolve); });
-const modelPort = mock.address().port;
-const reserve = createTcpServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-	const headers = body === undefined ? {} : { 'content-type': 'application/json' };
-	if (method === 'POST' && (/^\/api\/sessions\/[^/]+\/messages$/.test(route) || route === '/api/rooms')) headers['idempotency-key'] = randomUUID();
-	const response = await fetch(base + route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
-	return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body) => { const result = await request(method, route, body); assert.equal(result.status, 200, `${method} ${route}: ${JSON.stringify(result.body)}`); return result.body; };
-const waitFor = async (fn, label, timeout = 20000) => {
-	const deadline = Date.now() + timeout;
-	while (Date.now() < deadline) {
-		const result = await fn();
-		if (result) return result;
-		await new Promise((resolve) => setTimeout(resolve, 150));
-	}
-	throw new Error(`timeout waiting for ${label}`);
-};
+const modelPort = mock.port;
+const waitFor = (fn, label, timeoutMs = 20_000) => waitUntil(fn, { timeoutMs, intervalMs: 150, message: `timeout waiting for ${label}` });
 const findFile = async (dir, name) => {
 	for (const entry of await readdir(dir, { withFileTypes: true })) {
 		const full = path.join(dir, entry.name);
@@ -85,10 +59,8 @@ const findFile = async (dir, name) => {
 	}
 	return undefined;
 };
-let started = false;
 try {
-	await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-	started = true;
+	await start();
 	const catalog = await ok('GET', '/api/providers/custom');
 	await ok('PUT', '/api/providers/custom/fixture', { expectedRevision: catalog.revision, name: 'Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', models: [{ id: 'fixture-model' }] });
 	await ok('POST', '/api/providers/fixture/key', { apiKey: 'fixture-only' });
@@ -130,10 +102,8 @@ try {
 	assert.equal(await readFile(written, 'utf8'), 'native evidence\n');
 	// 委派门禁：原生执行已封存，assertDelegationReady 不拦截后续流程（台账无 started/unknown）。
 	assert.equal(ledger.executions.some((entry) => entry.status === 'started' || entry.status === 'unknown'), false);
-	await run(cli, ['stop'], { env, timeout: 20000 });
-	started = false;
-	await run(cli, ['start', '--port', String(port)], { env, timeout: 30000 });
-	started = true;
+	await stop();
+	await start();
 	// 冷启动后台账仍可读且记录保持封存态（不被误判为中断）。
 	const cold = JSON.parse(await readFile(path.join(home, 'state', 'native-executions.json'), 'utf8'));
 	assert.equal(cold.executions.find((entry) => entry.toolCallId === 'call-native-write')?.status, 'completed');
@@ -151,7 +121,6 @@ try {
 	assert(/not found|未知|不存在|pi-b|enum|Invalid/i.test(JSON.stringify(groupHistory)), 'forged out-of-scope tool was not rejected');
 	console.log(JSON.stringify({ home, sessionId, groupRoom: group.room.id, nativeExecution: record.id, changeSet: record.changeSet.id, changedPaths: record.changeSet.changedPaths, tools: [...exposed].filter((name) => ['bash', 'read', 'edit', 'write'].includes(name) || name === 'delegation') }, null, 2));
 } finally {
-	if (started) await run(cli, ['stop'], { env, timeout: 20000 }).catch(() => {});
-	for (const socket of sockets) socket.destroy();
-	await new Promise((resolve) => mock.close(resolve));
+	await stop();
+	await mock.close();
 }

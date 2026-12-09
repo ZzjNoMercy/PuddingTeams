@@ -229,9 +229,11 @@ export function parseWindowsFileV4(raw: unknown): WindowsFileV4 {
 	}
 	const roomSessions: Record<string, RoomSessionRefV4> = {};
 	for (const [key, value] of Object.entries(raw.roomSessions)) roomSessions[key] = parseRoomSession(value, key, windows, new Set(Object.keys(sessionRefs)));
-	for (const [key, room] of Object.entries(roomSessions)) {
-		if (!Object.values(windows).some((window) => window.roomSessionIds.includes(key))) fail(`roomSession ${key} 没有窗口引用`);
-		if (room.roomId !== Object.values(windows).find((window) => window.roomSessionIds.includes(key))!.id) fail(`roomSession ${key} roomId 不一致`);
+	for (const [key, window] of Object.entries(windows)) {
+		if (window.type !== "group") continue;
+		for (const roomSessionId of window.roomSessionIds) {
+			if (!roomSessions[roomSessionId] || roomSessions[roomSessionId]!.roomId !== key) fail(`group window ${key} 引用缺失的 roomSession: ${roomSessionId}`);
+		}
 	}
 	const participantSessions: Record<string, ParticipantSessionRefV4> = {};
 	for (const [key, value] of Object.entries(raw.participantSessions)) participantSessions[key] = parseParticipant(value, key, roomSessions, sessionRefs);
@@ -257,51 +259,4 @@ export function parseWindowsFileV4(raw: unknown): WindowsFileV4 {
 		sessionRefs,
 		...(isRecord(raw.retiredCreationOperations) ? { retiredCreationOperations: raw.retiredCreationOperations as Record<string, string> } : {}),
 	};
-}
-
-/** 只保留仍被窗口引用的 RoomSession，以及其 active/retired Participant 与 owner Session。 */
-export function pruneWindowsFileV4(data: WindowsFileV4): WindowsFileV4 {
-	const referencedRooms = new Set(Object.values(data.windows).flatMap((window) => window.roomSessionIds));
-	const roomSessions: Record<string, RoomSessionRefV4> = {};
-	for (const [key, room] of Object.entries(data.roomSessions)) if (referencedRooms.has(key)) roomSessions[key] = room;
-	const participantSessions: Record<string, ParticipantSessionRefV4> = {};
-	for (const [key, participant] of Object.entries(data.participantSessions)) {
-		if (roomSessions[participant.roomSessionId] && participant.state !== "tombstoned") participantSessions[key] = participant;
-	}
-	const owned = new Set(Object.values(data.windows).flatMap((window) => window.sessions));
-	for (const key of Object.keys(participantSessions)) owned.add(key);
-	const sessionRefs: Record<string, SessionRefV4> = {};
-	for (const [key, ref] of Object.entries(data.sessionRefs)) if (owned.has(key)) sessionRefs[key] = ref;
-	return { ...data, roomSessions, participantSessions, sessionRefs };
-}
-
-export interface ParticipantContextV4 {
-	window: WindowRecordV4;
-	roomSession: RoomSessionRefV4;
-	participant: ParticipantSessionRefV4;
-	active: boolean;
-}
-
-export function participantContext(data: Pick<WindowsFileV4, "windows" | "roomSessions" | "participantSessions">, agentSessionId: string): ParticipantContextV4 | undefined {
-	const participant = data.participantSessions[agentSessionId];
-	if (!participant) return undefined;
-	const roomSession = data.roomSessions[participant.roomSessionId];
-	if (!roomSession) return undefined;
-	const window = data.windows[roomSession.roomId];
-	if (!window || window.type !== "group") return undefined;
-	return { window, roomSession, participant, active: window.activeRoomSessionId === roomSession.roomSessionId };
-}
-
-export interface RoomContextV4 {
-	window: WindowRecordV4;
-	roomSession: RoomSessionRefV4;
-	active: boolean;
-}
-
-export function roomSessionContext(data: Pick<WindowsFileV4, "windows" | "roomSessions">, roomSessionId: string): RoomContextV4 | undefined {
-	const roomSession = data.roomSessions[roomSessionId];
-	if (!roomSession) return undefined;
-	const window = data.windows[roomSession.roomId];
-	if (!window || window.type !== "group") return undefined;
-	return { window, roomSession, active: window.activeRoomSessionId === roomSessionId };
 }

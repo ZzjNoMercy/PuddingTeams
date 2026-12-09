@@ -1,9 +1,46 @@
-import { type AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type AgentSession, type AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { DelegationRecord, DelegationStore } from "./delegation-store.js";
 import type { TeamsStore } from "../store/teams.js";
 import { liveWorkerSession } from "./pi-driver.js";
 import type { DelegationTimelineEvent, DelegationTimelineStore } from "./delegation-timeline-store.js";
-import { liveWorkerMessages, replayWorkerSessionMessages, subscribeWorkerSession, workerRunningToolCallIds } from "./worker-process-session.js";
+
+type LiveWorkerSessionLookup = (handle: string) => AgentSession | undefined;
+
+function liveWorkerMessages(handle: string, liveLookup: LiveWorkerSessionLookup = liveWorkerSession): unknown[] | undefined {
+	const live = liveLookup(handle);
+	if (!live) return undefined;
+	if (live.isStreaming) return [...live.messages];
+	return live.sessionManager.getBranch().filter((entry) => entry.type === "message").map((entry) => entry.message);
+}
+
+async function replayWorkerSessionMessages(handle: string, dir: string): Promise<unknown[] | undefined> {
+	const info = (await SessionManager.listAll(dir)).find((session) => session.id === handle);
+	if (!info) return undefined;
+	return SessionManager.open(info.path, dir).getBranch().filter((entry) => entry.type === "message").map((entry) => (entry as { message: unknown }).message);
+}
+
+function workerRunningToolCallIds(handle: string, liveLookup: LiveWorkerSessionLookup = liveWorkerSession): string[] {
+	const live = liveLookup(handle);
+	if (!live || !live.isStreaming) return [];
+	const pending = new Set<string>();
+	for (const message of live.messages) {
+		const m = message as { role?: string; content?: unknown; toolCallId?: string };
+		if (m.role === "assistant" && Array.isArray(m.content)) {
+			for (const block of m.content) {
+				const b = block as { type?: string; id?: string };
+				if (b?.type === "toolCall" && typeof b.id === "string") pending.add(b.id);
+			}
+		} else if (m.role === "toolResult" && typeof m.toolCallId === "string") {
+			pending.delete(m.toolCallId);
+		}
+	}
+	return [...pending];
+}
+
+function subscribeWorkerSession(handle: string, listener: (event: AgentSessionEvent) => void, liveLookup: LiveWorkerSessionLookup = liveWorkerSession): (() => void) | undefined {
+	const live = liveLookup(handle);
+	return live ? live.subscribe(listener) : undefined;
+}
 
 /**
  * pi worker 执行过程可视化（只读）：pi worker 的 child session 是完整 pi

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { SqliteStore } from "../platform/sqlite-store.js";
 import {
   ReadLaterError,
   cleanTags,
@@ -24,38 +24,30 @@ type Row = {
   record_json: string;
 };
 export class ReadLaterStore {
-  constructor(readonly directory: string) {}
-  private db<T>(fn: (db: DatabaseSync) => T): T {
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const db = new DatabaseSync(path.join(this.directory, "read-later.sqlite"));
-    try {
-      db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
-   CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL,url TEXT NOT NULL,deleted INTEGER NOT NULL,record_json TEXT NOT NULL);
+  private readonly sqlite: SqliteStore;
+  constructor(readonly directory: string) {
+    this.sqlite = new SqliteStore(path.join(directory, "read-later.sqlite"), {
+      wal: true,
+      schema: `CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL,url TEXT NOT NULL,deleted INTEGER NOT NULL,record_json TEXT NOT NULL);
    CREATE UNIQUE INDEX IF NOT EXISTS unique_live_url ON items(owner_id,url) WHERE deleted=0;
    CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,record_json TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY,item_id TEXT NOT NULL,record_json TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS operations(owner_id TEXT NOT NULL,id TEXT NOT NULL,hash TEXT,item_id TEXT NOT NULL,job_id TEXT,PRIMARY KEY(owner_id,id));
-   CREATE TABLE IF NOT EXISTS promotions(owner_id TEXT NOT NULL,id TEXT NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(owner_id,id));`);
-      // operations.hash 曾 NOT NULL；retry 行不再携带 hash，旧库需重建该表去掉约束。
-      const hashColumn = (db.prepare("PRAGMA table_info(operations)").all() as { name: string; notnull: number }[]).find(c => c.name === "hash");
-      if (hashColumn?.notnull) db.exec(`BEGIN;
+   CREATE TABLE IF NOT EXISTS promotions(owner_id TEXT NOT NULL,id TEXT NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(owner_id,id));`,
+      init: (db) => {
+        // operations.hash 曾 NOT NULL；retry 行不再携带 hash，旧库需重建该表去掉约束。
+        const hashColumn = (db.prepare("PRAGMA table_info(operations)").all() as { name: string; notnull: number }[]).find(c => c.name === "hash");
+        if (hashColumn?.notnull) db.exec(`BEGIN;
    CREATE TABLE operations_migrated(owner_id TEXT NOT NULL,id TEXT NOT NULL,hash TEXT,item_id TEXT NOT NULL,job_id TEXT,PRIMARY KEY(owner_id,id));
    INSERT INTO operations_migrated SELECT owner_id,id,hash,item_id,job_id FROM operations;
    DROP TABLE operations;
    ALTER TABLE operations_migrated RENAME TO operations;
    COMMIT;`);
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const result = fn(db);
-        db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    } finally {
-      db.close();
-    }
+      },
+    });
+  }
+  private db<T>(fn: (db: DatabaseSync) => T): T {
+    return this.sqlite.txSync(fn);
   }
   private item(
     db: DatabaseSync,

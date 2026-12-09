@@ -9,7 +9,8 @@
 		"./spawn": "./src/spawn.ts",
 		"./http-jsonl": "./src/http-jsonl.ts",
 		"./jsonl-lines": "./src/jsonl-lines.ts",
-		"./observe": "./src/observe.ts"
+		"./observe": "./src/observe.ts",
+		"./cli-driver": "./src/cli-driver.ts"
 	},
 	"files": [
 		"src"

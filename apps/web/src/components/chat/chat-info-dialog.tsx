@@ -2,26 +2,9 @@
 
 import { forwardRef, type ButtonHTMLAttributes } from "react";
 import { ChevronDownIcon, XIcon } from "lucide-react";
-import { agentDisplayName, type RoomSession, type RoomSummary } from "@/lib/types";
+import type { RoomSession, RoomSummary } from "@/lib/types";
 import { SessionMenu } from "./session-menu";
 import { ManagerAvatar, WorkerAvatar } from "./worker-avatar";
-
-function GroupAvatar({ room }: { room: RoomSummary }) {
-	const shownMembers = room.members.slice(0, 2);
-	return (
-		<div className="flex shrink-0 -space-x-2 pl-0.5">
-			{shownMembers.map((member, index) => (
-				<WorkerAvatar
-					key={member.name}
-					name={member.name}
-					size={36}
-					className={`ring-2 ring-background ${index === 0 ? "relative z-10" : ""}`}
-				/>
-			))}
-			{shownMembers.length === 0 ? <ManagerAvatar size={40} className="chat-manager-avatar" /> : null}
-		</div>
-	);
-}
 
 function InfoRow({
 	label,
@@ -91,7 +74,6 @@ export function ChatInfoDialog({
 	open,
 	onOpenChange,
 	onRename,
-	onEditPrompt,
 	onSwitchWorkspace,
 	onSwitchSession,
 	onNewSession,
@@ -102,24 +84,20 @@ export function ChatInfoDialog({
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	onRename: () => void;
-	onEditPrompt: () => void;
 	onSwitchWorkspace: () => void;
 	onSwitchSession: (sessionId: string) => void | Promise<void>;
 	onNewSession?: () => void | Promise<void>;
 	onRenameSession: (session: RoomSession) => void;
 	onDeleteSession: (session: RoomSession) => void;
 }) {
-	const isGroup = room.type === "group";
 	const isDirect = room.type === "direct";
 	const directMember = isDirect ? room.members[0] : undefined;
 	const activeSession = room.sessions.find((session) => session.active);
 	const activeSessionName = activeSession?.name || activeSession?.firstMessage || "新会话";
 	const workspaceName = room.workspace?.name ?? "默认目录";
-	const profileDescription = isGroup
-		? `Manager 负责对话，可委派 ${room.members.length} 位 Worker；也可直接执行工作。`
-		: isDirect
-			? directMember?.description || "执行具体任务并返回结果。"
-			: "负责理解消息、安排任务并汇总结果。";
+	const profileDescription = isDirect
+		? directMember?.description || "执行具体任务并返回结果。"
+		: "负责理解消息、安排任务并汇总结果。";
 	const runAction = (action: () => void) => {
 		onOpenChange(false);
 		setTimeout(action, 0);
@@ -136,9 +114,7 @@ export function ChatInfoDialog({
 
 				<div className="chat-info-scroll">
 					<div className="chat-info-profile">
-						{isGroup ? (
-							<GroupAvatar room={room} />
-						) : isDirect && directMember ? (
+						{isDirect && directMember ? (
 							<WorkerAvatar name={directMember.name} size={40} />
 						) : (
 							<ManagerAvatar size={40} className="chat-manager-avatar" />
@@ -151,36 +127,14 @@ export function ChatInfoDialog({
 						</div>
 					</div>
 
-					{isGroup ? (
-						<section className="chat-info-section">
-							<div className="chat-info-section-label">可委派 Worker · {room.members.length}</div>
-							<div className="chat-member-grid">
-								<div className="chat-member-item"><ManagerAvatar size={34} className="chat-manager-avatar small" /><span>Manager</span></div>
-								{room.members.map((member) => (
-									<div key={member.name} className="chat-member-item" title={member.description}>
-										<WorkerAvatar name={member.name} size={34} />
-										<span>{agentDisplayName(member)}</span>
-									</div>
-								))}
-							</div>
-						</section>
-					) : null}
-
 					<section className="chat-info-section">
 						<h3 className="chat-info-section-label">聊天</h3>
 						<div className="chat-info-list">
 							<InfoRow
-								label={isGroup ? "群聊名称" : "对话名称"}
+								label="对话名称"
 								value={room.name}
 								onSelect={() => runAction(onRename)}
 							/>
-							{room.type === "group" ? (
-								<InfoRow
-									label="协作规则"
-									value={room.prompt || "使用默认协作规则"}
-									onSelect={() => runAction(onEditPrompt)}
-								/>
-							) : null}
 						</div>
 					</section>
 

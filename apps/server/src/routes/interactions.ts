@@ -73,26 +73,6 @@ export function registerInteractionsRoutes(
 	teams: TeamsStore,
 	workStates?: WorkStateStore,
 ): void {
-	// 列出某个窗口下的 pending 审批卡。
-	app.get<{ Querystring: { windowId?: string; sessionId?: string } }>("/api/interactions", async (req) => {
-		const { windowId, sessionId } = req.query;
-		let interactions = (await runtime.listInteractions(windowId))
-			.filter((interaction) => interaction.status === "pending" || interaction.status === "responding");
-		if (sessionId) {
-			const pairs = await Promise.all(interactions.map(async (interaction) => ({
-				interaction,
-				delegation: await runtime.getDelegationById(interaction.id),
-			})));
-			interactions = pairs.filter((pair) => pair.delegation?.managerSessionId === sessionId).map((pair) => pair.interaction);
-		}
-		return {
-			interactions: await Promise.all(interactions.map(async (interaction) => ({
-				...projectInteraction(interaction),
-				replacementCandidates: await invoker.replacementCandidates(interaction.id),
-			}))),
-		};
-	});
-
 	// 单个 interaction（含请求集合，供审批卡对账/刷新恢复）。H3：按 interaction id。
 	app.get<{ Params: { id: string } }>("/api/interactions/:id", async (req, reply) => {
 		const interaction = await runtime.getInteraction(req.params.id);

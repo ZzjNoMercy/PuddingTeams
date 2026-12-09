@@ -31,15 +31,11 @@ async function acceptNotes(acceptance: KnowledgeAcceptanceStore, objects: Knowle
 
 test("索引仅从账本+快照构建；title/heading/body 排序；pending_new 不可见", async () => {
 	const { acceptance, objects, index } = await fixture("basic");
-	const ledger = await acceptNotes(acceptance, objects, "b1", {
+	const snapshot = await acceptNotes(acceptance, objects, "b1", {
 		"alpha.md": "---\ntitle: 部署手册\n---\n正文提到流水线\n",
 		"beta.md": "# 流水线指南\nbody\n",
 		"gamma.md": "正文里有流水线三个字\n",
-		"draft.md": "流水线 草稿\n",
 	}, 0);
-	// 移除 draft：模拟它从未被采纳（pending_new 根本不在账本）。
-	await acceptance.removeEntries("b1", ["path:draft.md"]);
-	const snapshot = await acceptance.getSnapshot("b1");
 	const built = await index.load("b1", snapshot);
 	assert.equal(built.fromCache, false);
 	assert.equal(built.notes.size, 3);
@@ -51,7 +47,6 @@ test("索引仅从账本+快照构建；title/heading/body 排序；pending_new 
 	assert.equal(truncated, false);
 	assert.deepEqual(results.map((hit) => hit.path), ["beta.md", "alpha.md", "gamma.md"]);
 	assert.ok(!results.some((hit) => hit.path === "draft.md"));
-	void ledger;
 });
 
 test("多关键词按空白分词 OR 匹配：命中词越多排名越高，连续短语优先", async () => {

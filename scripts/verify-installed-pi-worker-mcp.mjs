@@ -1,25 +1,18 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp } from 'node:fs/promises';
-import path from 'node:path';
-import { promisify } from 'node:util';
 import { registerPiWorkerFixture } from './installed-worker-fixture.mjs';
+import { createInstalledHarness, startMockServer, waitForBrowserHold, waitUntil } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-const mode = process.argv[3] ?? 'verify';
-if (!cli || !path.isAbsolute(cli) || !['verify', 'browser-hold', 'browser-stream-hold'].includes(mode)) throw new Error('Usage: node scripts/verify-installed-pi-worker-mcp.mjs /absolute/path/to/puddingteams [verify|browser-hold|browser-stream-hold]');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-pi-worker-mcp-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const sockets = new Set();
-const track = (server) => server.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-const close = async (server) => { for (const socket of sockets) socket.destroy(); await new Promise((resolve) => server.close(resolve)); };
-const listen = async (server) => { track(server); await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); }); return server.address().port; };
+const { cli, mode, home, base, request, ok, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-pi-worker-mcp-',
+  usage: 'node scripts/verify-installed-pi-worker-mcp.mjs /absolute/path/to/puddingteams [verify|browser-hold|browser-stream-hold]',
+  modes: ['verify', 'browser-hold', 'browser-stream-hold'],
+  defaultMode: 'verify',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+  timeoutMs: 20_000,
+  idempotency: 'messages',
+});
 const mcpSeen = [];
-const mcp = createServer(async (req, res) => {
+const mcp = await startMockServer(async (req, res) => {
   if (req.method === 'GET') return void res.writeHead(404).end();
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -35,13 +28,13 @@ const mcp = createServer(async (req, res) => {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.end(`event: message\r\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: data.id, result })}\r\n\r\n`);
 });
-const mcpPort = await listen(mcp);
+const mcpPort = mcp.port;
 let modelCalls = 0;
 let managerDelegations = 0;
 let workerToolCalls = 0;
 const toolSurfaces = [];
 let pendingBrowserReply = null;
-const model = createServer(async (req, res) => {
+const model = await startMockServer(async (req, res) => {
   if (mode === 'browser-stream-hold' && req.method === 'GET' && req.url === '/__fixture/pending') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ pending: Boolean(pendingBrowserReply) }));
   }
@@ -88,21 +81,14 @@ const model = createServer(async (req, res) => {
   }
   res.end('data: [DONE]\n\n');
 });
-const modelPort = await listen(model);
-const reserve = createTcpServer();
-const port = await listen(reserve);
-await close(reserve);
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-  const response = await fetch(base + route, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(route.endsWith('/messages') ? { 'idempotency-key': randomUUID() } : {}) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body) => { const result = await request(method, route, body); assert.equal(result.status, 200, `${method} ${route}: ${JSON.stringify(result.body)}`); return result.body; };
-const waitFor = async (fn, label) => { const deadline = Date.now() + 20_000; while (Date.now() < deadline) { const value = await fn(); if (value) return value; await new Promise((resolve) => setTimeout(resolve, 150)); } throw new Error(`timeout waiting for ${label}: ${JSON.stringify({ mcpSeen: mcpSeen.slice(-5), modelCalls, managerDelegations, workerToolCalls, lastToolSurfaces: toolSurfaces.slice(-3) })}`); };
-let started = false;
+const modelPort = model.port;
+const waitFor = (fn, label) => waitUntil(fn, {
+  timeoutMs: 20_000,
+  intervalMs: 150,
+  message: `timeout waiting for ${label}: ${JSON.stringify({ mcpSeen: mcpSeen.slice(-5), modelCalls, managerDelegations, workerToolCalls, lastToolSurfaces: toolSurfaces.slice(-3) })}`,
+});
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   await registerPiWorkerFixture(base);
   const agents = (await ok('GET', '/api/agents')).agents;
   const worker = agents.find((agent) => agent.name === 'pi-b');
@@ -132,16 +118,9 @@ try {
   assert.ok(processes.length >= 2, 'two Pi Worker delegations should be discoverable');
   const directRoom = (await ok('GET', '/api/rooms')).rooms.find((item) => item.type === 'direct' && item.members?.some((member) => member.name === 'pi-b'));
   console.log(JSON.stringify({ home, base, cli, mode, managerSession: room.activeSession, directRoomId: directRoom?.id, directSessionId: directRoom?.activeSession, modelControlUrl: mode === 'browser-stream-hold' ? `http://127.0.0.1:${modelPort}/__fixture` : undefined, modelCalls, mcpSeen, delegationIds: processes.map((item) => item.delegationId), piToolSurface: toolSurfaces.find((names) => names.some((name) => name.includes('ping'))) }, null, 2));
-  if (mode === 'browser-hold' || mode === 'browser-stream-hold') {
-    await new Promise((resolve) => {
-      const done = () => { clearTimeout(timer); process.off('SIGINT', done); process.off('SIGTERM', done); resolve(); };
-      const timer = setTimeout(done, 15 * 60_000);
-      process.once('SIGINT', done);
-      process.once('SIGTERM', done);
-    });
-  }
+  if (mode === 'browser-hold' || mode === 'browser-stream-hold') await waitForBrowserHold();
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20_000 }).catch(() => {});
-  await close(model);
-  await close(mcp);
+  await stop();
+  await model.close();
+  await mcp.close();
 }

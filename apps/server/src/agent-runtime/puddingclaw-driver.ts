@@ -12,7 +12,7 @@ import type {
 import { HttpJsonlError, streamHttpJsonl } from "@puddingteams/pwcp/http-jsonl";
 import { normalizePuddingClawJson, PUDDINGCLAW_CAPABILITIES } from "./normalize.js";
 import { handoffDirFor, handoffRelativePath } from "./handoff.js";
-import { spawnWorker } from "./transport/spawn.js";
+import { spawnWorker } from "@puddingteams/pwcp/spawn";
 
 export interface PuddingClawDriverOptions {
 	/** Concrete transport selected by the Agent Connector binding. */
@@ -310,24 +310,57 @@ export class PuddingClawDriver implements AgentDriver {
 		return { ...event, providerState: { ...(event.providerState ?? {}), task: message } };
 	}
 
-	private async runCli(
-		args: string[],
-		stdin: unknown,
+	private failedEvent(errorCode: string, error: string, recoverable: boolean, cancelled = false): AgentEvent {
+		return {
+			type: "failed",
+			result: {
+				agentId: this.id,
+				status: cancelled ? "cancelled" : "failed",
+				errorCode,
+				error,
+				recoverable,
+			},
+		};
+	}
+
+	private async runWithRecovery(
 		ctx: InvocationContext,
-		streamProgress = false,
+		attempt: (remainingMs: number, attemptStartedAt: number, recovering: boolean) => Promise<{
+			event: AgentEvent;
+			lostLongResponse: boolean;
+			stillRunning: boolean;
+		}>,
 	): Promise<AgentEvent> {
 		const activeMs = this.opts.timeoutMs ?? ctx.timeouts?.activeMs ?? 900_000;
 		const startedAt = Date.now();
-		const recoveryDeadline = startedAt + Math.min(
-			activeMs,
-			this.opts.connectionRecoveryMs ?? activeMs,
-		);
+		const recoveryDeadline = startedAt + Math.min(activeMs, this.opts.connectionRecoveryMs ?? activeMs);
 		let recovering = false;
 		let recoveryAttempt = 0;
 
 		for (;;) {
 			const attemptStartedAt = Date.now();
 			const remainingMs = Math.max(1, startedAt + activeMs - attemptStartedAt);
+			const outcome = await attempt(remainingMs, attemptStartedAt, recovering);
+			if (!(outcome.lostLongResponse || outcome.stillRunning) || Date.now() >= recoveryDeadline || ctx.signal?.aborted) {
+				return outcome.event;
+			}
+			recovering = true;
+			recoveryAttempt += 1;
+			ctx.onUpdate?.(
+				outcome.stillRunning ? "上游任务仍在执行，正在等待结果…" : "连接已断开，但上游可能仍在执行；正在恢复同一任务的结果…",
+				{ running: true, recovering: true, recoveryAttempt },
+			);
+			await this.recoveryDelay(ctx.signal);
+		}
+	}
+
+	private runCli(
+		args: string[],
+		stdin: unknown,
+		ctx: InvocationContext,
+		streamProgress = false,
+	): Promise<AgentEvent> {
+		return this.runWithRecovery(ctx, async (remainingMs, attemptStartedAt, recovering) => {
 			const observer = streamProgress
 				? createPuddingClawActivityObserver((projected) => this.emitWorkerActivity(projected, ctx))
 				: undefined;
@@ -349,28 +382,13 @@ export class PuddingClawDriver implements AgentDriver {
 				observer?.flush();
 			}
 			const event = this.eventFromSpawn(res, ctx, remainingMs);
-			const attemptAgeMs = Date.now() - attemptStartedAt;
 			const result = event.type === "failed" ? event.result : undefined;
-			const lostLongResponse =
-				result?.errorCode === "connection_error" &&
-				attemptAgeMs >= (this.opts.connectionRecoveryMinAgeMs ?? 30_000);
-			const stillRunning =
-				recovering &&
-				result?.errorCode === "http_error" &&
-				/identical Worker Run is already in progress/i.test(result.error);
-
-			if (!(lostLongResponse || stillRunning) || Date.now() >= recoveryDeadline || ctx.signal?.aborted) {
-				return event;
-			}
-
-			recovering = true;
-			recoveryAttempt += 1;
-			ctx.onUpdate?.(
-				stillRunning ? "上游任务仍在执行，正在等待结果…" : "连接已断开，但上游可能仍在执行；正在恢复同一任务的结果…",
-				{ running: true, recovering: true, recoveryAttempt },
-			);
-			await this.recoveryDelay(ctx.signal);
-		}
+			return {
+				event,
+				lostLongResponse: result?.errorCode === "connection_error" && (Date.now() - attemptStartedAt) >= (this.opts.connectionRecoveryMinAgeMs ?? 30_000),
+				stillRunning: recovering && result?.errorCode === "http_error" && /identical Worker Run is already in progress/i.test(result.error),
+			};
+		});
 	}
 
 	private async requestHttpJson(
@@ -410,36 +428,21 @@ export class PuddingClawDriver implements AgentDriver {
 				? "interaction_conflict"
 				: error.code;
 		const cancelled = errorCode === "cancelled";
-		return {
-			type: "failed",
-			result: {
-				agentId: this.id,
-				status: cancelled ? "cancelled" : "failed",
-				errorCode,
-				error: cancelled ? "任务已取消" : `PuddingClaw HTTP 调用失败：${stderrSummary(detail).replace(/^：/, "")}`,
-				recoverable: errorCode === "connection_error" || errorCode === "http_error" || errorCode === "interaction_conflict",
-			},
-		};
+		return this.failedEvent(
+			errorCode,
+			cancelled ? "任务已取消" : `PuddingClaw HTTP 调用失败：${stderrSummary(detail).replace(/^：/, "")}`,
+			errorCode === "connection_error" || errorCode === "http_error" || errorCode === "interaction_conflict",
+			cancelled,
+		);
 	}
 
-	private async runHttp(
+	private runHttp(
 		requestPath: string,
 		body: Record<string, unknown>,
 		ctx: InvocationContext,
 	): Promise<AgentEvent> {
-		const activeMs = this.opts.timeoutMs ?? ctx.timeouts?.activeMs ?? 900_000;
-		const startedAt = Date.now();
-		const recoveryDeadline = startedAt + Math.min(activeMs, this.opts.connectionRecoveryMs ?? activeMs);
-		let recovering = false;
-		let recoveryAttempt = 0;
-		// A connection can disappear after the Backend has announced its Run id.
-		// Keep the latest handle across retry attempts so cancellation during the
-		// recovery delay still reaches the original upstream Run.
 		let activeRunHandle = "";
-
-		for (;;) {
-			const attemptStartedAt = Date.now();
-			const remainingMs = Math.max(1, startedAt + activeMs - attemptStartedAt);
+		return this.runWithRecovery(ctx, async (remainingMs, attemptStartedAt, recovering) => {
 			const observer = createPuddingClawActivityObserver((projected) => this.emitWorkerActivity(projected, ctx));
 			let terminal: Record<string, unknown> | undefined;
 			try {
@@ -462,7 +465,6 @@ export class PuddingClawDriver implements AgentDriver {
 						if (envelope.event === "result" && envelope.data && typeof envelope.data === "object") {
 							terminal = envelope.data as Record<string, unknown>;
 						} else if (!envelope.event && (typeof envelope.status === "string" || typeof envelope.outcome === "string")) {
-							// Completed idempotency replays and older Backends return one JSON object.
 							terminal = envelope;
 						}
 					},
@@ -477,34 +479,26 @@ export class PuddingClawDriver implements AgentDriver {
 						timeoutMs: 10_000,
 					}).catch(() => undefined);
 				}
-				const attemptAgeMs = Date.now() - attemptStartedAt;
-				const lostLongResponse = transportError.code === "connection_error"
-					&& attemptAgeMs >= (this.opts.connectionRecoveryMinAgeMs ?? 30_000);
-				const stillRunning = recovering
-					&& transportError.status === 409
-					&& /identical Worker Run is already in progress/i.test(transportError.responseBody ?? transportError.message);
-				if (!(lostLongResponse || stillRunning) || Date.now() >= recoveryDeadline || ctx.signal?.aborted) {
-					return this.httpFailure(transportError, requestPath);
-				}
-				recovering = true;
-				recoveryAttempt += 1;
-				ctx.onUpdate?.(
-					stillRunning ? "上游任务仍在执行，正在等待结果…" : "连接已断开，但上游可能仍在执行；正在恢复同一任务的结果…",
-					{ running: true, recovering: true, recoveryAttempt },
-				);
-				await this.recoveryDelay(ctx.signal);
-				continue;
+				return {
+					event: this.httpFailure(transportError, requestPath),
+					lostLongResponse: transportError.code === "connection_error" && (Date.now() - attemptStartedAt) >= (this.opts.connectionRecoveryMinAgeMs ?? 30_000),
+					stillRunning: recovering && transportError.status === 409 && /identical Worker Run is already in progress/i.test(transportError.responseBody ?? transportError.message),
+				};
 			} finally {
 				observer.flush();
 			}
 
 			if (!terminal) {
-				return this.httpFailure(new HttpJsonlError("HTTP JSONL stream ended without a result event", "protocol_error"), requestPath);
+				return {
+					event: this.httpFailure(new HttpJsonlError("HTTP JSONL stream ended without a result event", "protocol_error"), requestPath),
+					lostLongResponse: false,
+					stillRunning: false,
+				};
 			}
 			const event = normalizePuddingClawJson(terminal);
 			if (event.type === "completed") ctx.onUpdate?.("worker 执行完成", { httpStatus: 200 });
-			return this.withHandoffPaths(event, ctx);
-		}
+			return { event: this.withHandoffPaths(event, ctx), lostLongResponse: false, stillRunning: false };
+		});
 	}
 
 	private emitWorkerActivity(projected: { label: string; activity: WorkerActivity }, ctx: InvocationContext): void {
@@ -534,49 +528,13 @@ export class PuddingClawDriver implements AgentDriver {
 		ctx: InvocationContext,
 		timeoutMs: number,
 	): AgentEvent {
-		if (res.timedOut) {
-			return {
-				type: "failed",
-				result: {
-					agentId: this.id,
-					status: "failed",
-					errorCode: "timeout",
-					error: `worker 超时（${Math.round(timeoutMs / 1000)}s）`,
-					recoverable: false,
-				},
-			};
-		}
-		if (res.killed) {
-			return {
-				type: "failed",
-				result: { agentId: this.id, status: "cancelled", errorCode: "cancelled", error: "任务已取消", recoverable: true },
-			};
-		}
-		// M1：启动超时（30s 内没有任何 stdout）且无输出时，判启动失败而不是干等到
-		// 活跃超时（§8.3 启动超时）。
+		if (res.timedOut) return this.failedEvent("timeout", `worker 超时（${Math.round(timeoutMs / 1000)}s）`, false);
+		if (res.killed) return this.failedEvent("cancelled", "任务已取消", true, true);
 		if (res.startupTimedOut && !res.stdout.trim() && res.lines.length === 0) {
-			return {
-				type: "failed",
-				result: {
-					agentId: this.id,
-					status: "failed",
-					errorCode: "startup_timeout",
-					error: `worker「${this.cmd()}」在 ${Math.round((ctx.timeouts?.startupMs ?? 30_000) / 1000)}s 内未输出任何内容`,
-					recoverable: false,
-				},
-			};
+			return this.failedEvent("startup_timeout", `worker「${this.cmd()}」在 ${Math.round((ctx.timeouts?.startupMs ?? 30_000) / 1000)}s 内未输出任何内容`, false);
 		}
 		if (res.exitCode === -1 && res.spawnError) {
-			return {
-				type: "failed",
-				result: {
-					agentId: this.id,
-					status: "failed",
-					errorCode: "spawn_error",
-					error: `无法启动 worker「${this.cmd()}」：${res.spawnError.message}`,
-					recoverable: true,
-				},
-			};
+			return this.failedEvent("spawn_error", `无法启动 worker「${this.cmd()}」：${res.spawnError.message}`, true);
 		}
 
 		const rawLastLine = res.lines.length > 0 ? res.lines[res.lines.length - 1] : undefined;
@@ -590,36 +548,17 @@ export class PuddingClawDriver implements AgentDriver {
 			if (event.type === "completed") ctx.onUpdate?.("worker 执行完成", { exitCode: res.exitCode });
 			return this.withHandoffPaths(event, ctx);
 		}
-		// Fall back to the accumulated stdout as a single JSON.
 		if (res.stdout.trim()) {
 			let raw: unknown;
-			try {
-				raw = JSON.parse(res.stdout.trim());
-			} catch {
-				raw = undefined;
-			}
+			try { raw = JSON.parse(res.stdout.trim()); }
+			catch { raw = undefined; }
 			if (raw !== undefined) return this.withHandoffPaths(normalizePuddingClawJson(raw), ctx);
 		}
-		// The CLI can exit before emitting JSONL when its Backend rejects the
-		// request. Preserve that transport failure instead of blaming the protocol.
 		const httpStatus = res.exitCode !== 0 ? res.stderr.match(/^\s*HTTP\s+(5\d{2})(?:\s|:|$)/m)?.[1] : undefined;
 		if (httpStatus) {
-			return this.httpFailure(new HttpJsonlError(
-				res.stderr, "http_error", Number(httpStatus),
-			), "");
+			return this.httpFailure(new HttpJsonlError(res.stderr, "http_error", Number(httpStatus)), "");
 		}
-		return {
-			type: "failed",
-			result: {
-				agentId: this.id,
-				status: "failed",
-				errorCode: "protocol_error",
-				// M2：stderr 只取有界摘要（§8.1），并脱敏 token 形字符串，避免敏感
-				// 诊断进入模型上下文/JSONL。
-				error: `worker「${this.cmd()}」返回非 JSON 输出${stderrSummary(res.stderr)}`,
-				recoverable: false,
-			},
-		};
+		return this.failedEvent("protocol_error", `worker「${this.cmd()}」返回非 JSON 输出${stderrSummary(res.stderr)}`, false);
 	}
 
 	async *run(input: RunInput, ctx: InvocationContext): AsyncIterable<AgentEvent> {

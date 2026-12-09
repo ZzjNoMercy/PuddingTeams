@@ -29,9 +29,10 @@ async function fixture() {
 	const runtime = new KnowledgeRuntimeService({ bindings, acceptance, objects, selections, teams, stateDir: path.join(root, "state"), cacheDir: path.join(root, "cache") });
 	const jobs = new CuratorJobStore(path.join(root, "state")), reviews = new ReviewStore(path.join(root, "reviews"));
 	let failRevision = false;
-	const curator = new WikiCuratorService({ jobs, reviews, bindings, acceptance, objects, sources, runtime, teams, cacheDir: path.join(root, "cache"), generate: async (job, _surface, submit) => {
+	const curator = new WikiCuratorService({ jobs, reviews, bindings, acceptance, objects, sources, runtime, teams, cacheDir: path.join(root, "cache"), generate: async (job, _surface, submit, workspace) => {
 		if (job.revision && failRevision) throw new Error("revision model temporarily unavailable");
-		await submit.execute("submit", { pages: [{ path: "note.md", content: `---\nsources: [${job.sources[0]!.id}]\n---\n${job.revision ? job.revision.feedback : "旧候选"}\n`, reason: job.revision?.feedback ?? "第一次整理" }] }, undefined, undefined, {} as never);
+		await workspace.write("library/note.md", `---\nsources: [${job.sources[0]!.id}]\n---\n${job.revision ? job.revision.feedback : "旧候选"}\n`);
+		await submit.execute("submit", { summary: job.revision?.feedback ?? "第一次整理" }, undefined, undefined, {} as never);
 	} });
 	const publications = new PublishJournal(path.join(root, "operations"));
 	const revisions = new WikiRevisionService({ reviews, jobs, curator, bindings, objects, publications });
@@ -122,10 +123,11 @@ test("连续退回保留已离开当前基线但经实际阅读的旧采纳来�
 		const original = await f.objects.put(Buffer.from("# fixed accepted A\n"));
 		await f.acceptance.adopt(f.binding.id, [{ relativePath: "source.md", contentHash: original.hash, acceptedBy: OWNER }], 0);
 		const source = Object.values((await f.acceptance.getSnapshot(f.binding.id)).entries)[0]!;
-		curator = new WikiCuratorService({ ...f, cacheDir: path.join(f.root, "cache"), generate: async (job, surface, submit) => {
+		curator = new WikiCuratorService({ ...f, cacheDir: path.join(f.root, "cache"), generate: async (job, surface, submit, workspace) => {
 			const result = await surface.tools.find((tool) => tool.name === "knowledge_read")!.execute("read", { bindingId: f.binding.id, noteRef: source.acceptanceId }, undefined, undefined, {} as never);
 			assert.match(JSON.stringify(result), /fixed accepted A/);
-			await submit.execute("submit", { pages: [{ path: "output.md", content: `---\nsources: [${source.acceptanceId}]\n---\n${job.revision?.feedback ?? "first"}`, reason: "保留固定证据" }] }, undefined, undefined, {} as never);
+			await workspace.write("library/output.md", `---\nsources: [${source.acceptanceId}]\n---\n${job.revision?.feedback ?? "first"}`);
+			await submit.execute("submit", { summary: "保留固定证据" }, undefined, undefined, {} as never);
 		} });
 		const service = new WikiRevisionService({ ...f, curator });
 		const created = await curator.create({ ownerId: OWNER, operationId: "chain", bindingId: f.binding.id, agentId: "wiki", task: "据A整理" }); await curator.waitForIdle();

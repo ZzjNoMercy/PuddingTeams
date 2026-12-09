@@ -5,7 +5,7 @@ export interface ConnectionVault {
 	read(): Promise<string | undefined>;
 	write(value: string): Promise<void>;
 }
-export interface UserCredential {
+interface UserCredential {
 	accessToken: string;
 	refreshToken?: string;
 	expiresAt: number;

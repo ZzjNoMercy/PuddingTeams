@@ -2,9 +2,7 @@ import { readFile } from "node:fs/promises";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import {
 	ResourceLibraryError,
-	createSkill,
 	createTemplate,
-	deleteSkill,
 	deleteTemplate,
 	importSkill,
 	importSkillsFromZip,
@@ -13,9 +11,7 @@ import {
 	listTemplates,
 	readSkill,
 	readTemplate,
-	updateSkill,
 	updateTemplate,
-	type SkillInput,
 	type TemplateInput,
 } from "../pi-bridge/resource-library.js";
 
@@ -32,23 +28,6 @@ export function registerResourcesRoutes(app: FastifyInstance): void {
 		if (err instanceof ResourceLibraryError) return reply.code(err.status).send({ error: err.message });
 		const msg = err instanceof Error ? err.message : String(err);
 		return reply.code(400).send({ error: msg });
-	}
-
-	function parseSkillInput(body: Partial<Record<string, unknown>> | null | undefined): SkillInput {
-		if (!body || typeof body.content !== "string") {
-			throw new ResourceLibraryError(400, "body must be { content: string, description?, disableModelInvocation? }");
-		}
-		if (body.description !== undefined && typeof body.description !== "string") {
-			throw new ResourceLibraryError(400, "description 必须是字符串");
-		}
-		if (body.disableModelInvocation !== undefined && typeof body.disableModelInvocation !== "boolean") {
-			throw new ResourceLibraryError(400, "disableModelInvocation 必须是布尔值");
-		}
-		return {
-			content: body.content,
-			...(typeof body.description === "string" ? { description: body.description } : {}),
-			...(typeof body.disableModelInvocation === "boolean" ? { disableModelInvocation: body.disableModelInvocation } : {}),
-		};
 	}
 
 	function parseTemplateInput(body: Partial<Record<string, unknown>> | null | undefined): TemplateInput {
@@ -79,42 +58,9 @@ export function registerResourcesRoutes(app: FastifyInstance): void {
 
 	app.get("/api/resources/skills", async () => listSkills());
 
-	app.post<{ Body: Partial<Record<string, unknown>> }>("/api/resources/skills", async (req, reply) => {
-		try {
-			if (typeof req.body?.name !== "string") throw new ResourceLibraryError(400, "body must be { name, content, ... }");
-			const skill = await createSkill(req.body.name, parseSkillInput(req.body));
-			const { diagnostics } = await listSkills();
-			return reply.code(201).send({ skill, diagnostics });
-		} catch (err) {
-			return sendError(reply, err);
-		}
-	});
-
 	app.get<{ Params: { name: string } }>("/api/resources/skills/:name", async (req, reply) => {
 		try {
 			return { skill: await readSkill(req.params.name) };
-		} catch (err) {
-			return sendError(reply, err);
-		}
-	});
-
-	app.put<{ Params: { name: string }; Body: Partial<Record<string, unknown>> }>(
-		"/api/resources/skills/:name",
-		async (req, reply) => {
-			try {
-				const skill = await updateSkill(req.params.name, parseSkillInput(req.body));
-				const { diagnostics } = await listSkills();
-				return { skill, diagnostics };
-			} catch (err) {
-				return sendError(reply, err);
-			}
-		},
-	);
-
-	app.delete<{ Params: { name: string } }>("/api/resources/skills/:name", async (req, reply) => {
-		try {
-			await deleteSkill(req.params.name);
-			return reply.code(204).send();
 		} catch (err) {
 			return sendError(reply, err);
 		}

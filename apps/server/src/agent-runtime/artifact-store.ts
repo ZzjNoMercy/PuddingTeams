@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import path from "node:path";
+import { SerialQueue, writeAtomicJson } from "../store/atomic-json.js";
 
 /** 交付物登记记录（§15.6）：push / observe 两种来源登记后无差别。 */
 export interface ArtifactRecord {
@@ -48,14 +49,14 @@ interface ArtifactsFile {
  * blobsDir；写路径与 DelegationStore 一致（进程内互斥 + tmp 原子 rename）。
  */
 export class ArtifactStore {
-	private queue: Promise<unknown> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	private readonly file: string;
 	private readonly downloadsDir: string;
 	/** artifact.created 事件订阅方（index.ts 挂到 manager session 通知通道）。 */
 	private listeners = new Set<(record: ArtifactRecord) => void>();
 
 	constructor(
-		private readonly stateDir: string,
+		stateDir: string,
 		private readonly blobsDir: string,
 	) {
 		this.file = path.join(stateDir, "artifacts.json");
@@ -87,12 +88,7 @@ export class ArtifactStore {
 	}
 
 	private serialize<T>(fn: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(fn, fn);
-		this.queue = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
+		return this.queue.run(fn);
 	}
 
 	private async load(): Promise<Record<string, ArtifactRecord>> {
@@ -106,11 +102,8 @@ export class ArtifactStore {
 		}
 	}
 
-	private async write(all: Record<string, ArtifactRecord>): Promise<void> {
-		await mkdir(this.stateDir, { recursive: true });
-		const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
-		await writeFile(tmp, JSON.stringify({ version: 1, artifacts: all }, null, 2) + "\n", "utf-8");
-		await rename(tmp, this.file);
+	private write(all: Record<string, ArtifactRecord>): Promise<void> {
+		return writeAtomicJson(this.file, { version: 1, artifacts: all }, { pretty: true, fsync: false, dirSync: false, exclusive: false });
 	}
 
 	/** 登记一个交付物（push/observe 无差别）。大小和哈希都以冻结副本为准。 */

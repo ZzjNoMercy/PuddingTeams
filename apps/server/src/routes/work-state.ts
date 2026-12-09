@@ -162,45 +162,6 @@ export function registerWorkStateRoutes(
 		}
 	});
 
-	app.get<{ Params: { id: string } }>("/api/sessions/:id/work-plan", async (req, reply) => {
-		try {
-			await requireOwnedSession(req.params.id);
-			const workState = await workStates.getActive(req.params.id);
-			if (!workState) return reply.code(404).send({ error: "Session Goal 不存在" });
-			const delegations = runtime ? (await runtime.listDelegations(undefined, req.params.id)).filter((item) => item.goalId === workState.goalId).map(publicDelegation) : [];
-			return { workState, plan: workState.plan ?? null, delegations };
-		} catch (err) { return sendError(reply, err) }
-	});
-
-	app.put<{
-		Params: { id: string };
-		Body: {
-			expectedGoalId: string;
-			expectedRevision: number;
-			expectedEpoch?: number;
-			title?: string;
-			upsertItems: Array<{
-				id?: string; title: string; description?: string; assignedAgentId?: string; dependsOn?: string[]; acceptanceCriteria: string[]; sourceGoalCriteria?: string[];
-				verificationPolicy?: Partial<import("../store/work-state.js").WorkItemVerificationPolicy>;
-				workspaceExecutionClass?: import("../store/work-state.js").WorkspaceExecutionClass;
-				workspaceExecutionPolicy?: Partial<import("../store/work-state.js").WorkspaceExecutionPolicy>;
-			}>;
-			removeItemIds?: string[];
-			cancelItemIds?: string[];
-			reopenItemIds?: string[];
-			confirmGoalCoverage?: boolean;
-			reason: string;
-		};
-	}>("/api/sessions/:id/work-plan", async (req, reply) => {
-		try {
-			await requireOwnedSession(req.params.id);
-			if (!req.body.expectedGoalId?.trim()) return reply.code(400).send({ error: "更新 WorkPlan 需要 expectedGoalId" });
-			const { expectedGoalId, expectedRevision, expectedEpoch, ...input } = req.body;
-			const workState = await workStates.updatePlan(req.params.id, expectedRevision, input, idempotencyKey(req.headers as Record<string, unknown>), expectedEpoch, expectedGoalId);
-			return { workState, plan: workState.plan };
-		} catch (err) { return sendError(reply, err) }
-	});
-
 	app.post<{
 		Params: { id: string; workItemId: string };
 		Body: { expectedGoalId: string; expectedRevision: number; expectedEpoch: number; expectedWorkItemRevision: number; expectedSubmissionId: string; verdict: "accepted" | "revision" | "blocked"; summary: string; evidenceRefs?: string[] };
@@ -219,34 +180,6 @@ export function registerWorkStateRoutes(
 				},
 			});
 			return { workState, workItem: workState.plan?.items[req.params.workItemId] };
-		} catch (err) { return sendError(reply, err) }
-	});
-
-	app.get<{ Params: { id: string } }>("/api/sessions/:id/work-plan/summary", async (req, reply) => {
-		try {
-			await requireOwnedSession(req.params.id);
-			const state = await workStates.getActive(req.params.id);
-			if (!state) return reply.code(404).send({ error: "Session Goal 不存在" });
-			const items = Object.values(state.plan?.items ?? {});
-			return {
-				goalId: state.goalId,
-				revision: state.revision,
-				epoch: state.execution.epoch,
-				executionStatus: state.execution.status,
-				accepted: items.filter((item) => item.status === "accepted").length,
-				total: items.filter((item) => item.status !== "cancelled").length,
-				pendingReview: items.filter((item) => item.status === "submitted").length,
-				running: items.filter((item) => item.status === "in_progress" || item.status === "waiting_admission" || item.status === "waiting_input").length,
-			};
-		} catch (err) { return sendError(reply, err) }
-	});
-
-	app.get<{ Params: { id: string } }>("/api/sessions/:id/goal/recovery", async (req, reply) => {
-		try {
-			await requireOwnedSession(req.params.id);
-			const workState = await workStates.getActive(req.params.id);
-			if (!workState) return reply.code(404).send({ error: "Session Goal 不存在" });
-			return { goalId: workState.goalId, execution: workState.execution, revision: workState.revision };
 		} catch (err) { return sendError(reply, err) }
 	});
 
@@ -340,44 +273,6 @@ export function registerWorkStateRoutes(
 			if (runtime) await Promise.all(active.map((item) => runtime.cancel(item.id, { cwd: item.cwdSnapshot, env: process.env }).catch(() => undefined)));
 			return result;
 		} catch (err) { return sendError(reply, err) }
-	});
-
-	app.post<{
-		Params: { id: string };
-		Body: {
-			expectedGoalId: string;
-			expectedRevision?: number;
-			requestedBy?: string;
-			question?: string;
-			context?: string;
-			options?: Array<{ id: string; label: string }>;
-			blockedAction?: string;
-			resumeHint?: string;
-			authorizationScope?: string;
-		};
-	}>("/api/sessions/:id/decision-requests", async (req, reply) => {
-		try {
-			await requireOwnedSession(req.params.id);
-			const body = req.body ?? {};
-			if (!body.expectedGoalId?.trim()) return reply.code(400).send({ error: "创建决策请求需要 expectedGoalId" });
-			if (!body.question || !body.blockedAction || !body.resumeHint) {
-				return reply.code(400).send({ error: "question、blockedAction、resumeHint 必填" });
-			}
-			return {
-				decision: await workStates.createDecision({
-					sessionId: req.params.id,
-					requestedBy: body.requestedBy?.trim() || "manager",
-					question: body.question,
-					context: body.context ?? "",
-					options: body.options,
-					blockedAction: body.blockedAction,
-					resumeHint: body.resumeHint,
-					authorizationScope: body.authorizationScope,
-				}, idempotencyKey(req.headers as Record<string, unknown>), body.expectedRevision, body.expectedGoalId),
-			};
-		} catch (err) {
-			return sendError(reply, err);
-		}
 	});
 
 	app.post<{

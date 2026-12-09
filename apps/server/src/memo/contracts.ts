@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { DomainError } from "../platform/domain-error.js";
 
 /** 速记生命周期决定可编辑、可删除、可再次整理；审核/发布状态只作为显示投影。 */
 export type MemoLifecycle = "unorganized" | "promoting" | "organized";
@@ -101,15 +102,7 @@ export interface MemoListDto {
 	nextBefore: string | null;
 }
 
-export class MemoError extends Error {
-	constructor(
-		readonly code: "invalid_input" | "not_found" | "conflict" | "unavailable",
-		message: string,
-	) {
-		super(message);
-		this.name = "MemoError";
-	}
-}
+export class MemoError extends DomainError<"invalid_input" | "not_found" | "conflict" | "unavailable"> {}
 
 export function digestMemo(value: unknown): string {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -154,20 +147,6 @@ function pushTag(tags: string[], raw: string): void {
 	const tag = raw.normalize("NFKC").trim().replace(/^#+/, "");
 	if (!tag || Array.from(tag).length > MEMO_TAG_LENGTH || tags.length >= MEMO_TAG_LIMIT) return;
 	if (!tags.includes(tag)) tags.push(tag);
-}
-
-/** Trusted server normalization for source evidence; never accepts model input. */
-export function normalizeMemoTags(values: readonly string[]): string[] {
-	const tags: string[] = [];
-	for (const value of values) {
-		if (typeof value !== "string") throw new MemoError("invalid_input", "标签无效");
-		pushTag(tags, value);
-	}
-	return tags;
-}
-
-export function sortedTags(tags: readonly string[]): string[] {
-	return [...tags].sort((a, b) => a.localeCompare(b, "zh-CN"));
 }
 
 /** 来源身份 hash 与顺序无关：tags 先规范化再排序。 */

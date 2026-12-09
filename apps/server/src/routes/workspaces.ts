@@ -88,11 +88,11 @@ export function registerWorkspacesRoutes(
 
 	app.post<{ Body: { initialPath?: string } }>("/api/workspaces/pick-directory", async (req, reply) => {
 		const requested = req.body?.initialPath?.trim();
-		if (!requested || !path.isAbsolute(requested)) {
+		if (requested && !path.isAbsolute(requested)) {
 			return reply.code(400).send({ error: "initialPath 必须是服务端绝对路径" });
 		}
 		try {
-			const initialPath = await realpath(requested);
+			const initialPath = requested ? await realpath(requested) : process.cwd();
 			if (!(await stat(initialPath)).isDirectory()) throw new Error("not a directory");
 			const selected = await nativePicker(initialPath);
 			if (!selected) return { cancelled: true };

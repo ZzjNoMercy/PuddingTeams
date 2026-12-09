@@ -1,42 +1,22 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:net';
-import { mkdtemp } from 'node:fs/promises';
-import path from 'node:path';
-import { promisify } from 'node:util';
 import { registerCodexFixture, registerPiWorkerFixture } from './installed-worker-fixture.mjs';
+import { createInstalledHarness } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-group-create-replay.mjs /absolute/path/to/puddingteams');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-group-create-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const reserve = createServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
+const { home, base, request, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-group-create-',
+  usage: 'node scripts/verify-installed-group-create-replay.mjs /absolute/path/to/puddingteams',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+});
 const key = randomUUID();
 const payload = { type: 'group', members: ['pi-b', 'codex'], name: '响应丢失回放' };
-const request = async (method, route, body, operationId) => {
-  const response = await fetch(base + route, {
-    method,
-    headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(operationId ? { 'idempotency-key': operationId } : {}) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
-  });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
 const rooms = async () => {
   const result = await request('GET', '/api/rooms');
   assert.equal(result.status, 200, JSON.stringify(result.body));
   return result.body.rooms.filter((room) => room.type === 'group' && room.name === payload.name);
 };
-let started = false;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   await registerPiWorkerFixture(base);
   await registerCodexFixture(base);
   const missing = await request('POST', '/api/rooms', payload);
@@ -50,10 +30,8 @@ try {
   assert.equal(ignored.status, 200);
   await ignored.arrayBuffer();
   assert.equal((await rooms()).length, 1);
-  await run(cli, ['stop'], { env, timeout: 20_000 });
-  started = false;
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await stop();
+  await start();
   const replay = await request('POST', '/api/rooms', { ...payload, members: [...payload.members].reverse() }, key);
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
   assert.equal(replay.body.existed, true);
@@ -87,10 +65,8 @@ try {
   assert.equal(missingSwitchKey.body.code, 'room_operation_invalid');
   const switched = await request('POST', switchUrl, switchBody, switchKey);
   assert.equal(switched.status, 200, JSON.stringify(switched.body));
-  await run(cli, ['stop'], { env, timeout: 20_000 });
-  started = false;
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await stop();
+  await start();
   const switchReplay = await request('POST', switchUrl, switchBody, switchKey);
   assert.equal(switchReplay.status, 200, JSON.stringify(switchReplay.body));
   assert.equal(switchReplay.body.existed, true);
@@ -115,5 +91,5 @@ try {
   assert.equal(replayAfterSourceGone.body.room.id, switched.body.room.id);
   console.log(JSON.stringify({ home, roomId: group.id, sessionId: group.activeSession, replay: replay.body.existed, conflict: conflict.body.code, deletedReplay: gone.body.code, switchRoomId: switched.body.room.id, switchReplay: switchReplay.body.existed, switchConflict: switchConflict.body.code, staleSource: staleSource.body.code, missingSource: missingSource.body.code, replayAfterSourceGone: replayAfterSourceGone.body.existed }, null, 2));
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20_000 }).catch(() => undefined);
+  await stop();
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { curatorTaskView, inTaskGroup } from "./curator-task-view.js";
+import { curatorTaskView, inTaskGroup } from "../routes/wiki-curator.js";
 import type { CuratorJob } from "./curator-jobs.js";
 import type { StoredReviewBatch } from "./wiki/review-store.js";
 import type { StoredPublishOperation } from "./wiki/publish-journal.js";

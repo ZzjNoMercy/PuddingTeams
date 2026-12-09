@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { listExtensionCatalog } from "@/lib/api";
 import type { AgentConfig, PiManagerSettings } from "@/lib/types";
 import { THINKING_LEVELS, useModelCatalog } from "@/lib/model-catalog";
+import { THINKING_UNGRADED_NOTE } from "@/components/chat/model-pickers";
 import { ConfigSchemaForm, ModelSelectField } from "@/components/agents/form-parts";
 import type { ConfigDraft } from "@/components/agent-config/draft";
 import { SESSION_EFFECT_NOTE } from "@/components/agent-config/session-effect";
@@ -121,7 +122,7 @@ function ManagerFields({
 								</SelectContent>
 							</Select>
 							<small>
-								{graded ? "档位取自所选模型的 pi 原生映射；各 provider 的实际强度语义以服务商文档为准。" : "该模型只支持思考开/关，各档在链路上无差别。"}
+								{graded ? "档位取自所选模型的 pi 原生映射；各 provider 的实际强度语义以服务商文档为准。" : THINKING_UNGRADED_NOTE}
 							</small>
 						</label>
 					</div>

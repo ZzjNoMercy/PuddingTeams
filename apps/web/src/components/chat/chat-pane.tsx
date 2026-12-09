@@ -14,6 +14,7 @@ import {
 import { Loader } from "@/components/ai-elements/loader";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog, TextInputDialog } from "@/components/ui/confirm-dialog";
 import {
 	Dialog,
 	DialogContent,
@@ -24,29 +25,23 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
 import { preloadChatHistory, useChat } from "@/hooks/useChat";
+import { activateRoomSessionAndRefresh, createRoomSessionAndRefresh, deleteRoomSessionAndRefresh, useSessionRenameDialog } from "@/hooks/useRoomSessionActions";
 import { compactDay } from "@/lib/time";
-import { isIMEComposing } from "@/lib/ime";
 import { preferCurrentRoomSummary } from "@/lib/room-order";
 import {
 	actOnQueuedInput,
-	createRoomSession,
 	createWorkspace,
-	deleteRoomSession,
 	getRoom,
 	listWorkspaces,
 	markRoomRead,
-	renameRoomSession,
 	setActiveRoomSession,
 	switchRoomWorkspace,
 	updateRoom,
-	RoomCreationOperationConflictError,
 	RoomSelectionStaleError,
 	RoomSourceStaleError,
 	type MessageAttachmentInput,
 } from "@/lib/api";
-import { clearGroupCreationOperation, groupWorkspaceSwitchFingerprint, reserveGroupCreationOperation } from "@/lib/group-creation-operation";
 import { agentDisplayName, type ChatMessage, type ChatStatus, type RoomSession, type RoomSummary, type WorkspaceRecord } from "@/lib/types";
 import { Composer } from "./composer";
 import { QueuedInputList } from "./queued-input-list";
@@ -54,7 +49,7 @@ import { computeSessionStats } from "@/lib/session-stats";
 import { delegateWorker, groupForRender, isDelegateCall } from "@/lib/events";
 import { useAgentLabels } from "@/lib/avatars";
 import { AssistantGroup, Message, MessageQuickActionProvider } from "./message";
-import { ManagerAvatar, MemberStack, WorkerAvatar } from "./worker-avatar";
+import { ManagerAvatar, WorkerAvatar } from "./worker-avatar";
 import { DirectoryPickerDialog } from "./directory-picker-dialog";
 import { WorkspaceTrustDialog, needsTrustDecision } from "./workspace-trust-dialog";
 import { WorkspaceTrustBadge } from "./workspace-trust-badge";
@@ -543,7 +538,6 @@ function SessionChat({
 									本轮已有工具调用记录，但未找到最终回复。请先核对工具和审批状态，再决定是否发送新指令。
 								</p>
 							) : null}
-							<QueuedInputList items={queuedInputs} canSteer={canSteerQueued} busyKey={queuedActionBusy} onAction={(key, action) => void handleQueuedAction(key, action)} />
 
 						</ConversationContent>
 						</TranscriptGate>
@@ -589,6 +583,7 @@ function SessionChat({
 					onOpenWorkspace={onOpenWorkspace}
 					scrollButtonHostRef={setScrollButtonHost}
 					draft={composerDraft}
+					queuedSlot={<QueuedInputList items={queuedInputs} canSteer={canSteerQueued} busyKey={queuedActionBusy} onAction={(key, action) => void handleQueuedAction(key, action)} />}
 				/>
 			</div>
 			{!layoutReady ? (
@@ -614,22 +609,20 @@ function SessionChat({
 					) : null}
 				</div>
 			) : null}
-			<Dialog open={newMessageIntentOpen} onOpenChange={setNewMessageIntentOpen}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>将草稿作为新消息发送？</DialogTitle>
-						<DialogDescription>旧消息的结果仍未确认。请先核对上方历史；如果旧消息稍后出现，再发送可能产生第二条消息。确认后只会更新操作身份并保留草稿，需要你再次点击发送。</DialogDescription>
-					</DialogHeader>
-					<DialogFooter>
-						<Button type="button" variant="outline" onClick={() => setNewMessageIntentOpen(false)}>继续核对</Button>
-						<Button type="button" onClick={() => {
-							if (!startNewMessageIntent()) { toast.error("请先刷新并核对历史"); return; }
-							setNewMessageIntentOpen(false);
-							toast.info("草稿已保留；确认后请再次点击发送");
-						}}>保留草稿，发起新消息</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<ConfirmDialog
+				open={newMessageIntentOpen}
+				onOpenChange={setNewMessageIntentOpen}
+				title="将草稿作为新消息发送？"
+				description="旧消息的结果仍未确认。请先核对上方历史；如果旧消息稍后出现，再发送可能产生第二条消息。确认后只会更新操作身份并保留草稿，需要你再次点击发送。"
+				cancelLabel="继续核对"
+				cancelVariant="outline"
+				confirmLabel="保留草稿，发起新消息"
+				onConfirm={() => {
+					if (!startNewMessageIntent()) { toast.error("请先刷新并核对历史"); return; }
+					setNewMessageIntentOpen(false);
+					toast.info("草稿已保留；确认后请再次点击发送");
+				}}
+			/>
 		</div>
 	);
 }
@@ -679,8 +672,6 @@ export function ChatPane({
 	const [delayedConnectionStatus, setDelayedConnectionStatus] = useState<ChatStatus | null>(null);
 	const [renaming, setRenaming] = useState(false);
 	const [renameValue, setRenameValue] = useState("");
-	const [promptOpen, setPromptOpen] = useState(false);
-	const [promptValue, setPromptValue] = useState("");
 	const [chatInfoOpen, setChatInfoOpen] = useState(false);
 	const [workerProcessOpen, setWorkerProcessOpen] = useState(false);
 	const [goalRuntimeOpen, setGoalRuntimeOpen] = useState(false);
@@ -689,8 +680,10 @@ export function ChatPane({
 	const [requestedDelegationId, setRequestedDelegationId] = useState<string | null>(null);
 	const [requestedFullWorkerSession, setRequestedFullWorkerSession] = useState(false);
 	const [pendingDeleteSession, setPendingDeleteSession] = useState<{ kind: "room"; session: RoomSession } | null>(null);
-	const [renamingSession, setRenamingSession] = useState<{ kind: "room"; session: RoomSession } | null>(null);
-	const [sessionRenameValue, setSessionRenameValue] = useState("");
+	const sessionRename = useSessionRenameDialog(roomId, useCallback((updated: RoomSession) => {
+		setRoom((prev) => prev ? { ...prev, sessions: prev.sessions.map((session) => (session.id === updated.id ? updated : session)) } : prev);
+		toast.success("会话已重命名");
+	}, []));
 	const [workspaceOpen, setWorkspaceOpen] = useState(false);
 	const [workspaceOptions, setWorkspaceOptions] = useState<WorkspaceRecord[]>([]);
 	const [workspaceLoadError, setWorkspaceLoadError] = useState<string | null>(null);
@@ -842,8 +835,7 @@ export function ChatPane({
 			setRuntimeView("activity");
 			setRequestedDelegationId(null);
 			void preloadChatHistory(sessionId).catch(() => undefined);
-			await setActiveRoomSession(roomId, sessionId);
-			const updated = await getRoom(roomId);
+			const updated = await activateRoomSessionAndRefresh(roomId, sessionId);
 			if (updated.activeSession !== sessionId) throw new Error("当前会话已在其他窗口改变，请从会话列表重新打开");
 			setRoom(updated);
 			setActiveId(sessionId);
@@ -868,8 +860,7 @@ export function ChatPane({
 		setRuntimeView("activity");
 		setRequestedDelegationId(null);
 		try {
-			const created = await createRoomSession(roomId, undefined, { workspaceId: room.workspace?.id ?? null, cwdSnapshot: room.cwdSnapshot });
-			const updated = await getRoom(roomId);
+			const { created, updated } = await createRoomSessionAndRefresh(room);
 			if (updated.activeSession !== created.id) throw new Error("新会话已创建，但当前会话已在其他窗口改变，请从会话列表打开");
 			setRoom(updated);
 			setActiveId(created.id);
@@ -879,20 +870,12 @@ export function ChatPane({
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : String(err));
 		} finally { newSessionPending.current = false; }
-	}, [roomId, room, activeId, onSessionActivated, onRoomsMayHaveChanged]);
+	}, [room, activeId, onSessionActivated, onRoomsMayHaveChanged]);
 
 	const removeSession = useCallback(
 		async (sessionId: string) => {
 			try {
-				await deleteRoomSession(roomId, sessionId);
-			} catch (err) {
-				toast.error(err instanceof Error ? err.message : String(err));
-				return;
-			}
-			// 重新拉取窗口：删除 pinned 窗口的最后一个会话时，服务端会补一个
-			// 新空会话并激活；本地过滤无法表达这个替换。
-			try {
-				const updated = await getRoom(roomId);
+				const updated = await deleteRoomSessionAndRefresh(roomId, sessionId);
 				setRoom(updated);
 				setActiveId((previous) => updated.sessions.some((s) => s.id === previous) ? previous : updated.activeSession);
 			} catch (err) {
@@ -901,27 +884,6 @@ export function ChatPane({
 		},
 		[roomId],
 	);
-
-	const openSessionRename = useCallback((session: RoomSession) => {
-		setRenamingSession({ kind: "room", session });
-		setSessionRenameValue(session.name || session.firstMessage || "新对话");
-	}, []);
-
-	const saveSessionRename = useCallback(async () => {
-		if (!renamingSession || !sessionRenameValue.trim()) return;
-		try {
-				const updated = await renameRoomSession(roomId, renamingSession.session.id, sessionRenameValue.trim());
-				setRoom((prev) =>
-					prev
-						? { ...prev, sessions: prev.sessions.map((session) => (session.id === updated.id ? updated : session)) }
-						: prev,
-				);
-			setRenamingSession(null);
-			toast.success("会话已重命名");
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : String(err));
-		}
-	}, [renamingSession, roomId, sessionRenameValue]);
 
 	const openRename = useCallback(() => {
 		setRenameValue(room?.name ?? "");
@@ -939,22 +901,6 @@ export function ChatPane({
 			toast.error(err instanceof Error ? err.message : String(err));
 		}
 	}, [roomId, renameValue, onRoomUpdated]);
-
-	const openPrompt = useCallback(() => {
-		setPromptValue(room?.prompt ?? "");
-		setPromptOpen(true);
-	}, [room]);
-
-	const savePrompt = useCallback(async () => {
-		try {
-			const updated = await updateRoom(roomId, { prompt: promptValue.trim() || undefined });
-			setRoom(updated);
-			toast.success(updated.prompt ? "提示词已保存" : "已恢复默认提示词");
-			setPromptOpen(false);
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : String(err));
-		}
-	}, [roomId, promptValue]);
 
 	const openWorkspaceSwitch = useCallback(() => {
 		if (workspacePreparationRef.current || workspaceRequestRef.current) return;
@@ -996,16 +942,10 @@ export function ChatPane({
 			workspaceRequestRef.current = true;
 			setSwitchingWorkspace(true);
 			try {
-				const groupSwitch = room?.type === "group" && mode === "new_window";
-				const fingerprint = groupSwitch ? groupWorkspaceSwitchFingerprint(roomId, workspaceId) : "";
-				let storage: Storage | null = null;
-				try { storage = window.sessionStorage; } catch { /* Same-tab memory fallback. */ }
-				const operationId = groupSwitch ? reserveGroupCreationOperation(fingerprint, storage) : undefined;
 				let result: Awaited<ReturnType<typeof switchRoomWorkspace>>;
 				try {
-					result = await switchRoomWorkspace(roomId, workspaceId, mode, operationId, room ?? undefined);
+					result = await switchRoomWorkspace(roomId, workspaceId, mode, undefined, room ?? undefined);
 				} catch (error) {
-					if (operationId && (error instanceof RoomCreationOperationConflictError || error instanceof RoomSourceStaleError)) clearGroupCreationOperation(fingerprint, operationId, storage);
 					if (error instanceof RoomSourceStaleError) {
 						setWorkspaceSelectionError(`${error.message}。请重新打开来源房间后发起。`);
 						if (!error.unavailable) {
@@ -1028,7 +968,6 @@ export function ChatPane({
 					}
 					throw error;
 				}
-				if (operationId) clearGroupCreationOperation(fingerprint, operationId, storage);
 				setWorkspaceOpen(false);
 				if (result.room.id === roomId) {
 					setRoom(result.room);
@@ -1084,29 +1023,23 @@ export function ChatPane({
 	const type = room?.type ?? "solo";
 	const isSingle = type === "direct";
 	const currentPiWorker = isSingle && members[0]?.connector?.connectorId === "pi";
-	const isGroup = type === "group";
 	const headerTitle = room?.name ?? (roomLoadError ? "对话暂不可用" : "正在加载对话…");
 	const activeSession = room?.sessions.find((s) => s.id === activeId);
 	const sessionTitle = activeSession?.name?.trim() || "";
-	const subtitle =
-		type === "group"
-			? `${members.length} 位 Worker · Manager 在场`
-			: type === "direct"
-				? members[0]?.description || `与 ${members[0] ? agentDisplayName(members[0]) : ""} 单聊`
-			: room ? "理解消息、组织协作并汇总结果" : "";
+	const subtitle = isSingle
+		? members[0]?.description || `与 ${members[0] ? agentDisplayName(members[0]) : ""} 单聊`
+		: room ? "理解消息、组织协作并汇总结果" : "";
 	const workspaceTargetReady = !workspaceLoadError && !workspaceSelectionError && (switchToDefault || Boolean(targetWorkspaceId || workspacePath.trim()));
 	const workspaceLabel = room?.workspace ? `项目 · ${room.workspace.name}` : "默认目录";
 	const currentWorkspacePath = room?.workspace?.rootPath ?? room?.cwdSnapshot ?? "";
 	const recentWorkspaceOptions = workspaceOptions.filter((item) => item.id !== room?.workspace?.id);
 	const selectedRecentWorkspace = recentWorkspaceOptions.find((item) => item.id === targetWorkspaceId);
-	const newWindowLabel = type === "group" ? "新建群聊" : "新建/打开单聊";
+	const newWindowLabel = "新建/打开单聊";
 	const directoryPickerInitialPath =
 		workspacePath || workspaceOptions.find((item) => item.id === targetWorkspaceId)?.rootPath || room?.cwdSnapshot || "";
-	const emptyHint = isGroup
-		? `群聊：${members.map((m) => agentDisplayName(m)).join("、")} 在窗口里，pi manager 负责调度。试试对 manager 说：让 ${members[0] ? agentDisplayName(members[0]) : "worker"} 分析一个任务…`
-		: isSingle
-			? `和 ${members[0] ? agentDisplayName(members[0]) : "Worker"} 单聊。发送消息后由本窗口的 Worker 直接执行。`
-			: "开始和 pi manager 对话";
+	const emptyHint = isSingle
+		? `和 ${members[0] ? agentDisplayName(members[0]) : "Worker"} 单聊。发送消息后由本窗口的 Worker 直接执行。`
+		: "开始和 pi manager 对话";
 
 	return (
 		<div className="home-chat-pane relative flex h-full min-w-0">
@@ -1115,9 +1048,7 @@ export function ChatPane({
 			<header className="home-chat-header">
 				<div className="home-chat-identity">
 					{onOpenRoomList ? <Button type="button" size="icon" variant="ghost" className="home-open-rooms md:hidden" aria-label="打开对话列表" onClick={onOpenRoomList}><PanelLeftOpenIcon className="size-4" /></Button> : null}
-					{isGroup ? (
-						<MemberStack members={members} size={34} />
-					) : isSingle ? (
+					{isSingle ? (
 						<WorkerAvatar name={directMemberName} size={34} />
 					) : (
 						<ManagerAvatar size={34} />
@@ -1145,7 +1076,7 @@ export function ChatPane({
 						)}
 						onSwitch={switchSession}
 						onNew={newSession}
-						onRename={openSessionRename}
+						onRename={sessionRename.openRename}
 						onDelete={(session) => setPendingDeleteSession({ kind: "room", session })}
 					/>
 					{runtimeSummary && (runtimeSummary.hasGoal || runtimeSummary.sessionTotal > 0) ? (
@@ -1225,7 +1156,7 @@ export function ChatPane({
 					managerSessionId={activeId}
 					requestedDelegationId={requestedDelegationId}
 					requestedFullSession={requestedFullWorkerSession}
-					showWorkerFilter={isGroup}
+					showWorkerFilter={false}
 					open={workerProcessOpen}
 					onOpenChange={setWorkerProcessOpen}
 				/>
@@ -1238,97 +1169,38 @@ export function ChatPane({
 					open={chatInfoOpen}
 					onOpenChange={setChatInfoOpen}
 					onRename={openRename}
-					onEditPrompt={openPrompt}
 					onSwitchWorkspace={openWorkspaceSwitch}
 					onSwitchSession={switchSession}
 					onNewSession={newSession}
-					onRenameSession={openSessionRename}
+					onRenameSession={sessionRename.openRename}
 					onDeleteSession={(session) => setPendingDeleteSession({ kind: "room", session })}
 				/>
 			) : null}
 			</> : null}
 
-			<Dialog
+			<ConfirmDialog
 				open={pendingDeleteSession !== null}
 				onOpenChange={(open) => !open && setPendingDeleteSession(null)}
-			>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>删除会话</DialogTitle>
-						<DialogDescription>
-							确定删除「{pendingDeleteSession?.session.name || pendingDeleteSession?.session.firstMessage || "新对话"}」吗？该会话的历史记录将一并删除，无法恢复。
-						</DialogDescription>
-					</DialogHeader>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setPendingDeleteSession(null)}>
-							取消
-						</Button>
-						<Button
-							type="button"
-							variant="destructive"
-							onClick={() => {
-								if (pendingDeleteSession) void removeSession(pendingDeleteSession.session.id);
-								setPendingDeleteSession(null);
-							}}
-						>
-							删除
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+				title="删除会话"
+				description={`确定删除「${pendingDeleteSession?.session.name || pendingDeleteSession?.session.firstMessage || "新对话"}」吗？该会话的历史记录将一并删除，无法恢复。`}
+				confirmLabel="删除"
+				confirmVariant="destructive"
+				onConfirm={() => {
+					if (pendingDeleteSession) void removeSession(pendingDeleteSession.session.id);
+					setPendingDeleteSession(null);
+				}}
+			/>
 
-			<Dialog open={renamingSession !== null} onOpenChange={(open) => !open && setRenamingSession(null)}>
-				<DialogContent className="sm:max-w-sm">
-					<DialogHeader>
-						<DialogTitle>重命名会话</DialogTitle>
-					</DialogHeader>
-					<Input
-						value={sessionRenameValue}
-						onChange={(e) => setSessionRenameValue(e.target.value)}
-						placeholder="输入会话名称"
-						maxLength={60}
-						autoFocus
-						onKeyDown={(e) => {
-							if (e.key !== "Enter" || e.repeat || isIMEComposing(e)) return;
-							e.preventDefault();
-							void saveSessionRename();
-						}}
-					/>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setRenamingSession(null)}>
-							取消
-						</Button>
-						<Button type="button" disabled={!sessionRenameValue.trim()} onClick={() => void saveSessionRename()}>
-							保存
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
-
-			<Dialog open={promptOpen} onOpenChange={setPromptOpen}>
-				<DialogContent className="sm:max-w-lg">
-					<DialogHeader>
-						<DialogTitle>协作提示词</DialogTitle>
-					</DialogHeader>
-					<Textarea
-						value={promptValue}
-						onChange={(e) => setPromptValue(e.target.value)}
-						placeholder="例如：派活给 puddingclaw 前，先让它列出可用分析模型，把用户选定的 id 写进任务描述再委托。"
-						rows={8}
-						className="text-sm"
-					/>
-					<p className="text-xs text-muted-foreground">
-						定义这个群聊中 Manager 如何分工与汇总；只作用于本群聊的 Manager，不会发给 Worker。
-						留空使用默认协作规则；保存后从新会话开始生效。
-					</p>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setPromptOpen(false)}>
-							取消
-						</Button>
-						<Button type="button" onClick={() => void savePrompt()}>保存</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<TextInputDialog
+				open={sessionRename.open}
+				onOpenChange={(open) => !open && sessionRename.closeRename()}
+				title="重命名会话"
+				value={sessionRename.value}
+				onChange={sessionRename.setValue}
+				placeholder="输入会话名称"
+				maxLength={60}
+				onSubmit={() => void sessionRename.submitRename()}
+			/>
 
 			<Dialog
 				open={workspaceOpen}
@@ -1519,29 +1391,16 @@ export function ChatPane({
 				/>
 			) : null}
 
-			<Dialog open={renaming} onOpenChange={setRenaming}>
-				<DialogContent className="sm:max-w-sm">
-					<DialogHeader>
-						<DialogTitle>重命名对话</DialogTitle>
-					</DialogHeader>
-					<Input
-						value={renameValue}
-						onChange={(e) => setRenameValue(e.target.value)}
-						placeholder="默认按窗口类型显示"
-						onKeyDown={(e) => {
-							if (e.key !== "Enter" || e.repeat || isIMEComposing(e)) return;
-							e.preventDefault();
-							void saveRename();
-						}}
-					/>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setRenaming(false)}>
-							取消
-						</Button>
-						<Button type="button" onClick={() => void saveRename()}>保存</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<TextInputDialog
+				open={renaming}
+				onOpenChange={setRenaming}
+				title="重命名对话"
+				value={renameValue}
+				onChange={setRenameValue}
+				placeholder="默认按窗口类型显示"
+				requireNonEmpty={false}
+				onSubmit={() => void saveRename()}
+			/>
 		</div>
 	);
 }

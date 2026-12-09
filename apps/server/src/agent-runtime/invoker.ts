@@ -324,11 +324,6 @@ export class AgentInvoker {
 		return binding.sessionHandle;
 	}
 
-	/** 该窗口可委托的 Agent（启用的成员）。 */
-	async windowAgents(windowId: string): Promise<AgentConfig[]> {
-		return this.teams.windowMembers(windowId);
-	}
-
 	async delegatedSessionHandles(): Promise<Set<string>> {
 		return new Set((await this.runtime.listDelegations()).flatMap(record => record.sessionHandle ? [record.sessionHandle] : []));
 	}
@@ -381,6 +376,11 @@ export class AgentInvoker {
 	/** Goal reviewer 的只读证据投影：只返回属于该 manager Session 的委托。 */
 	async delegationsForManagerSession(managerSessionId: string) {
 		return this.runtime.listDelegations(undefined, managerSessionId);
+	}
+
+	/** 只读互动投影：返回该窗口下的审批/提问交互记录（用于房间 UI 投影）。 */
+	async interactionsForWindow(windowId: string) {
+		return this.runtime.listInteractions(windowId);
 	}
 
 	/**
@@ -913,7 +913,6 @@ export class AgentInvoker {
 		replacementAgentId: string,
 		signal?: AbortSignal,
 	): Promise<AgentInvokeResult> {
-		if (original.purpose === "knowledge_compile") throw new Error("CompileJob cannot be replaced through Manager admission");
 		const currentInteraction = await this.runtime.getInteraction(interactionId);
 		const replayCandidate = currentInteraction?.consumedRequestId === input.requestId;
 		const candidate = replayCandidate

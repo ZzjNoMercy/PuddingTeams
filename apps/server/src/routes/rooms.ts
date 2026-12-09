@@ -7,10 +7,12 @@ import type { AgentInvoker } from "../agent-runtime/invoker.js";
 import { isWorkspaceDirectoryAvailable, type WorkspaceSummary } from "../store/workspaces.js";
 import { WorkStateOperationConflictError, type WorkStateStore } from "../store/work-state.js";
 import type { ProductSettingsStore } from "../store/product-settings.js";
-import { readFile, realpath, rm, stat } from "node:fs/promises";
+import { open, readFile, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertWsOrigin } from "../platform/route-helpers.js";
 import { openNativeFile } from "../platform/native-file-opener.js";
+import { readBoundedPreviewBytes, TEXT_PREVIEW_EXTENSIONS, TEXT_PREVIEW_LIMIT } from "./file-preview.js";
 import { compareRoomActivity, RoomActivityProjector } from "./room-activity.js";
 import { SessionCreationOperations } from "../store/session-creation-operations.js";
 import { ChatNavigationStore } from "../store/chat-navigation.js";
@@ -23,10 +25,12 @@ import { RoomActivityStore } from "../rooms/room-activity-store.js";
 import { RoomForkStore } from "../rooms/room-fork-store.js";
 import { RoomFanoutStore } from "../rooms/room-fanout-store.js";
 import { RoomOperationStore } from "../rooms/room-operation-store.js";
-import { ParticipantTurnStore } from "../rooms/participant-turn-store.js";
+import { ParticipantTurnStore, ACTIVE_TURN_STATUSES } from "../rooms/participant-turn-store.js";
 import { createRoomRuntime } from "../rooms/room-runtime.js";
 import { RoomMessageError, type RoomParticipantRunner } from "../rooms/room-message-router.js";
 import { publicTurn } from "../rooms/room-event-bus.js";
+import { deriveRoomExecutionProjections } from "../rooms/room-execution-projection.js";
+import { withRoomAdmissionLock } from "../rooms/room-admission-lock.js";
 
 class FirstWorkMessageConflictError extends Error {
 	constructor() {
@@ -223,12 +227,14 @@ async function buildWindowSummary(
 			roomSessions: await Promise.all((w.roomSessionIds ?? []).map(async (roomSessionId) => {
 				const room = await teams.roomSession(roomSessionId);
 				const manager = await teams.managerSessionForRoom(roomSessionId);
+				const participants = await teams.participantSessionsForRoom(roomSessionId);
 				const status = roomActivityStatuses.get(roomSessionId);
 				return {
 					roomSessionId,
 					name: room?.customName ?? room?.generatedName ?? "新对话",
 					active: w.activeRoomSessionId === roomSessionId,
 					...(manager ? { managerParticipantSessionId: manager } : {}),
+					participantCount: participants.length,
 					hasUnreadActivity: status?.hasUnreadActivity ?? false,
 					lastMessagePreview: status?.entry?.lastMessagePreview ?? "",
 				};
@@ -479,49 +485,93 @@ export function registerRoomsRoutes(
 	 * room's frozen cwd; absolute paths must still stay inside that cwd or a
 	 * platform-owned attachment root. realpath containment also blocks symlink
 	 * escapes. */
+	const resolveAllowedRoomFile = async (window: WindowConfig, requestedRaw: string | undefined) => {
+		const requested = requestedRaw?.trim();
+		if (!requested || requested.includes("\0")) {
+			throw new Error("path must be a non-empty local file path");
+		}
+		const rawPath = requested.startsWith("file:")
+			? fileURLToPath(requested)
+			: requested;
+		const workspaceRoot = await realpath(await teams.workspaceFor(window.id));
+		const target = await realpath(
+			path.isAbsolute(rawPath) ? rawPath : path.resolve(workspaceRoot, rawPath),
+		);
+		const extraRoots = await Promise.all(
+			additionalFileRoots.map((root) => realpath(root).catch(() => undefined)),
+		);
+		const attachmentRoots = attachmentRoot
+			? await Promise.all([window.activeSession].map((sessionId) =>
+				realpath(path.join(attachmentRoot, sessionId.replace(/[^A-Za-z0-9_-]/g, "_"))).catch(() => undefined),
+			))
+			: [];
+		const sourceSnapshotId = (await teams.sessionRef?.(window.activeSession))?.sourceSnapshotId;
+		const snapshotRoot = localFiles?.snapshotAssetRoot && sourceSnapshotId && /^[A-Za-z0-9-]+$/.test(sourceSnapshotId)
+			? await realpath(path.join(localFiles.snapshotAssetRoot, sourceSnapshotId, "assets")).catch(() => undefined)
+			: undefined;
+		const allowedRoots = [
+			workspaceRoot,
+			...(snapshotRoot ? [snapshotRoot] : []),
+			...extraRoots.filter((root): root is string => Boolean(root)),
+			...attachmentRoots.filter((root): root is string => Boolean(root)),
+		];
+		const allowed = allowedRoots.some((root) => {
+			const relative = path.relative(root, target);
+			return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+		});
+		if (!allowed) throw new Error("文件不在当前项目或平台附件目录中");
+		return target;
+	};
+
 	app.post<{ Params: { id: string }; Body: { path?: string } }>(
 		"/api/rooms/:id/open-file",
 		async (req, reply) => {
 			const window = await teams.getWindow(req.params.id);
 			if (!window) return reply.code(404).send({ error: "window not found" });
-			const requested = req.body?.path?.trim();
-			if (!requested || requested.includes("\0")) {
-				return reply.code(400).send({ error: "path must be a non-empty local file path" });
-			}
 			try {
-				const rawPath = requested.startsWith("file:")
-					? fileURLToPath(requested)
-					: requested;
-				const workspaceRoot = await realpath(await teams.workspaceFor(window.id));
-				const target = await realpath(
-					path.isAbsolute(rawPath) ? rawPath : path.resolve(workspaceRoot, rawPath),
-				);
-				const extraRoots = await Promise.all(
-					additionalFileRoots.map((root) => realpath(root).catch(() => undefined)),
-				);
-				const attachmentRoots = attachmentRoot
-					? await Promise.all([window.activeSession].map((sessionId) =>
-						realpath(path.join(attachmentRoot, sessionId.replace(/[^A-Za-z0-9_-]/g, "_"))).catch(() => undefined),
-					))
-					: [];
-    const sourceSnapshotId=(await teams.sessionRef?.(window.activeSession))?.sourceSnapshotId;
-    const snapshotRoot=localFiles?.snapshotAssetRoot && sourceSnapshotId && /^[A-Za-z0-9-]+$/.test(sourceSnapshotId)
-     ? await realpath(path.join(localFiles.snapshotAssetRoot,sourceSnapshotId,"assets")).catch(()=>undefined) : undefined;
-				const allowedRoots = [
-					workspaceRoot,
-     ...(snapshotRoot ? [snapshotRoot] : []),
-					...extraRoots.filter((root): root is string => Boolean(root)),
-					...attachmentRoots.filter((root): root is string => Boolean(root)),
-				];
-				const allowed = allowedRoots.some((root) => {
-					const relative = path.relative(root, target);
-					return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-				});
-				if (!allowed) throw new Error("文件不在当前项目或平台附件目录中");
+				const target = await resolveAllowedRoomFile(window, req.body?.path);
 				const targetStat = await stat(target);
 				if (!targetStat.isFile() && !targetStat.isDirectory()) throw new Error("目标不是文件或目录");
 				await openLocalFile(target);
 				return { path: target };
+			} catch (err) {
+				return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+			}
+		},
+	);
+
+	/** 只读预览房间工作区内的文本/HTML 文件（复刻 open-file 的严格 realpath 边界校验，JSON 包装避免同源脚本执行）。 */
+	app.get<{ Params: { id: string }; Querystring: { path?: string } }>(
+		"/api/rooms/:id/file-preview",
+		async (req, reply) => {
+			const window = await teams.getWindow(req.params.id);
+			if (!window) return reply.code(404).send({ error: "window not found" });
+			try {
+				const target = await resolveAllowedRoomFile(window, req.query?.path);
+				const ext = path.extname(target).toLowerCase();
+				if (!TEXT_PREVIEW_EXTENSIONS.has(ext)) {
+					return reply.code(415).send({ error: "该文件类型不支持在线预览" });
+				}
+				const handle = await open(target, "r");
+				try {
+					const info = await handle.stat();
+					if (!info.isFile()) return reply.code(400).send({ error: "目标不是可预览的文件" });
+					if (info.size > TEXT_PREVIEW_LIMIT) {
+						return reply.code(413).send({ error: "文件体积超出在线预览上限", limit: TEXT_PREVIEW_LIMIT });
+					}
+					const bytes = await readBoundedPreviewBytes(handle);
+					if (!bytes) {
+						return reply.code(413).send({ error: "文件体积超出在线预览上限", limit: TEXT_PREVIEW_LIMIT });
+					}
+					return {
+						path: target,
+						name: path.basename(target),
+						extension: ext.replace(/^\./, ""),
+						content: bytes.toString("utf8"),
+					};
+				} finally {
+					await handle.close();
+				}
 			} catch (err) {
 				return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
 			}
@@ -874,8 +924,8 @@ export function registerRoomsRoutes(
 		},
 	);
 
-	/** 删除窗口（级联删除其全部 pi session）。solo 拒绝（405）。 */
-	app.delete<{ Params: { id: string }; Querystring: { onlySession?: string } }>("/api/rooms/:id", async (req, reply) => {
+	/** 删除窗口（级联删除其全部 pi session / 群内全部成员 session）。solo 拒绝（405）。 */
+	app.delete<{ Params: { id: string }; Querystring: { onlySession?: string; abortActive?: string } }>("/api/rooms/:id", async (req, reply) => {
 		if (req.query.onlySession !== undefined && (typeof req.query.onlySession !== "string" || !req.query.onlySession)) return reply.code(400).send({ error: "onlySession must be a non-empty session ID" });
 		const w = await teams.getWindow(req.params.id);
 		if (!w) return reply.code(404).send({ error: "window not found" });
@@ -883,16 +933,62 @@ export function registerRoomsRoutes(
 		if (w.type === "group" && req.query.onlySession !== undefined) {
 			return reply.code(409).send({ error: "群聊请按 RoomSession 删除；最后一个 RoomSession 不可单独删除", code: "last_room_session" });
 		}
+		const abortActive = req.query.abortActive === "true";
 		try {
+			if (w.type === "group" && roomTurns) {
+				const targetRoomIds = [...(w.roomSessionIds ?? [])];
+				// 先全量对账并扫描 unknown / 活动回合（绝不吞掉 RecoveryRequiredError，也不在发现 unknown 前破坏性中止其他会话）。
+				const roomsWithActive: string[] = [];
+				let totalActive = 0;
+				for (const roomSessionId of targetRoomIds) {
+					if (roomRuntime) await roomRuntime.recoverPending(roomSessionId);
+					const turns = await roomTurns.list(roomSessionId);
+					const unknownTurn = turns.find((turn) => turn.status === "unknown");
+					if (unknownTurn) {
+						return reply.code(409).send({ error: `房间存在未对账的未知回合（${unknownTurn.id}），请先进入会话确认无运行后再删除`, code: "room_turn_unknown" });
+					}
+					const running = turns.filter((turn) => ACTIVE_TURN_STATUSES.has(turn.status));
+					if (running.length > 0) {
+						roomsWithActive.push(roomSessionId);
+						totalActive += running.length;
+					}
+				}
+				if (totalActive > 0) {
+					if (!abortActive || !roomRuntime) {
+						return reply.code(409).send({ error: `群聊有 ${totalActive} 个进行中的回合；请停止运行后再删除`, code: "room_turn_active", activeTurnCount: totalActive });
+					}
+					for (const roomSessionId of roomsWithActive) {
+						await withRoomAdmissionLock(roomSessionId, async () => {
+							const latest = await roomTurns.list(roomSessionId);
+							if (latest.some((turn) => turn.status === "unknown")) {
+								throw new Error("room_turn_unknown");
+							}
+							if (latest.some((turn) => ACTIVE_TURN_STATUSES.has(turn.status))) {
+								await roomRuntime.abort(roomSessionId);
+							}
+						});
+					}
+				}
+			}
 			const remove = async () => {
 				const current = await teams.getWindow(req.params.id);
 				const groupRoomIds = current?.type === "group" ? [...(current.roomSessionIds ?? [])] : [];
+				if (current?.type === "group" && roomTurns) {
+					for (const roomSessionId of groupRoomIds) {
+						const latest = await roomTurns.list(roomSessionId);
+						if (latest.some((turn) => ACTIVE_TURN_STATUSES.has(turn.status))) {
+							throw new Error("room_turn_active");
+						}
+					}
+				}
 				const sessionIds = await teams.removeWindow(req.params.id, req.query.onlySession);
 				for (const sid of sessionIds) {
 					await sessions.remove(sid);
 					await workStates?.removeSession(sid);
 				}
 				for (const roomSessionId of groupRoomIds) {
+					roomRuntime?.bus.clearRoomStreams(roomSessionId);
+					await roomRuntime?.summaryCache.removeRoom(roomSessionId).catch(() => undefined);
 					await roomEvents?.remove(roomSessionId).catch(() => undefined);
 					await roomActivity?.removeRoom(roomSessionId).catch(() => undefined);
 					if (localFiles?.attachmentRoot) await rm(path.join(localFiles.attachmentRoot, roomSessionId), { recursive: true, force: true }).catch(() => undefined);
@@ -918,6 +1014,8 @@ export function registerRoomsRoutes(
 			return reply.code(204).send();
 		} catch (err) {
 			if (err instanceof Error && err.message === "single_session_window_changed") return reply.code(409).send({ error: "窗口内聊天已变化，请刷新后重试；其他聊天未删除", code: err.message });
+			if (err instanceof Error && err.message === "room_turn_unknown") return reply.code(409).send({ error: "房间存在未对账的未知回合，请先进入会话确认无运行后再删除", code: "room_turn_unknown" });
+			if (err instanceof Error && err.message === "room_turn_active") return reply.code(409).send({ error: "群聊有新的进行中回合；请重试删除", code: "room_turn_active" });
 			return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
 		}
 	});
@@ -932,6 +1030,15 @@ export function registerRoomsRoutes(
 			...(w.type === "group" ? { roomSessionIds: summary.roomSessionIds, activeRoomSessionId: summary.activeRoomSessionId, roomSessions: summary.roomSessions } : {}),
 		};
 	});
+
+	const requireRoomSession = async (roomId: string, sid: string, reply: import("fastify").FastifyReply) => {
+		const context = await teams.contextForRoomSession(sid);
+		if (!context || context.window.id !== roomId) {
+			reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+			return null;
+		}
+		return context;
+	};
 
 	/** 房间公开消息：服务端原子准入，执行在后台继续。 */
 	app.post<{ Params: { id: string; sid: string }; Body: { content?: unknown; mentions?: unknown; delivery?: unknown; expectedParticipantTurnId?: unknown; attachments?: unknown } }>(
@@ -950,8 +1057,8 @@ export function registerRoomsRoutes(
 			if (delivery !== "normal" && delivery !== "followUp") return reply.code(400).send({ error: "delivery 必须是 normal/followUp", code: "invalid_delivery" });
 			const expectedParticipantTurnId = req.body.expectedParticipantTurnId;
 			if (expectedParticipantTurnId !== undefined && typeof expectedParticipantTurnId !== "string") return reply.code(400).send({ error: "expectedParticipantTurnId 必须是字符串", code: "invalid_delivery" });
-			const context = await teams.contextForRoomSession(req.params.sid);
-			if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+			const context = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!context) return;
 			let attachments: Array<{ name: string; path: string; mediaType: string; size: number; sha256: string; kind: "file" | "image" }> | undefined;
 			if (Array.isArray(req.body.attachments) && req.body.attachments.length > 0) {
 				if (!localFiles?.uploads) return reply.code(503).send({ error: "附件存储未配置", code: "attachments_unavailable" });
@@ -985,6 +1092,7 @@ export function registerRoomsRoutes(
 					accepted: true,
 					roomEventId: result.roomEventId,
 					participantTurnId: result.turnId,
+					...(result.turnIds ? { participantTurnIds: result.turnIds } : {}),
 					persistence: result.persistence ?? "durable",
 				});
 			} catch (error) {
@@ -1003,14 +1111,6 @@ export function registerRoomsRoutes(
 		},
 	);
 
-	/** 房间活动/未读读模型（由 RoomEvent 投影，可重建）。 */
-	app.get<{ Params: { id: string; sid: string } }>("/api/rooms/:id/sessions/:sid/activity", async (req, reply) => {
-		if (!roomActivity) return reply.code(503).send({ error: "room activity store is not configured" });
-		const context = await teams.contextForRoomSession(req.params.sid);
-		if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
-		return await roomActivity.status(req.params.sid);
-	});
-
 	app.post<{ Params: { id: string; sid: string } }>("/api/rooms/:id/sessions/:sid/read", async (req, reply) => {
 		if (!roomActivity) return reply.code(503).send({ error: "room activity store is not configured" });
 		const context = await teams.contextForRoomSession(req.params.sid);
@@ -1018,17 +1118,48 @@ export function registerRoomsRoutes(
 		return { ok: true, ...(await roomActivity.markRead(req.params.sid)) };
 	});
 
-	/** 停止当前公开回合；先取消/abort 执行，再收敛 Turn。 */
-	app.post<{ Params: { id: string; sid: string } }>("/api/rooms/:id/sessions/:sid/abort", async (req, reply) => {
+	/** 停止当前公开回合（可选指定单个 turnId，支持多 @ 并行按卡停止）；先取消/abort 执行，再收敛 Turn。 */
+	app.post<{ Params: { id: string; sid: string }; Body?: { turnId?: unknown } }>("/api/rooms/:id/sessions/:sid/abort", async (req, reply) => {
 		if (!roomRuntime) return reply.code(503).send({ error: "room session stores are not configured" });
 		const context = await teams.contextForRoomSession(req.params.sid);
 		if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+		const turnId = typeof req.body?.turnId === "string" && req.body.turnId.trim() ? req.body.turnId.trim() : undefined;
 		try {
-			return { ok: true, ...(await roomRuntime.abort(req.params.sid)) };
+			return { ok: true, ...(await roomRuntime.abort(req.params.sid, turnId)) };
 		} catch (error) {
 			return reply.code(409).send({ error: error instanceof Error ? error.message : String(error), code: "room_abort_failed" });
 		}
 	});
+
+	/** 对正在运行的 Pi 成员回合发起原生 mid-turn steer（不写公共事件、不吞终稿）。 */
+	app.post<{ Params: { id: string; sid: string }; Body?: { content?: unknown; turnId?: unknown } }>(
+		"/api/rooms/:id/sessions/:sid/steer",
+		async (req, reply) => {
+			if (!roomRuntime || !roomTurns) return reply.code(503).send({ error: "room session stores are not configured" });
+			const context = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!context) return;
+			const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
+			if (!content) return reply.code(400).send({ error: "引导内容不能为空", code: "invalid_message" });
+			const requestedTurnId = typeof req.body?.turnId === "string" && req.body.turnId.trim() ? req.body.turnId.trim() : undefined;
+			const actives = (await roomTurns.list(req.params.sid)).filter((turn) => ACTIVE_TURN_STATUSES.has(turn.status));
+			const target = requestedTurnId ? actives.find((turn) => turn.id === requestedTurnId) : (actives.length === 1 ? actives[0] : undefined);
+			if (!target) return reply.code(409).send({ error: "没有可引导的进行中回合", code: "turn_not_running" });
+			if (target.status !== "running") {
+				return reply.code(409).send({ error: `当前回合处于 ${target.status} 状态，暂不支持中途引导`, code: "turn_not_steerable" });
+			}
+			if (target.execution?.kind === "direct_chat") {
+				return reply.code(409).send({ error: "外部 Connector 回合暂不支持中途引导", code: "turn_not_steerable" });
+			}
+			try {
+				const session = await sessions.open(target.agentSessionId);
+				if (session.isIdle) return reply.code(409).send({ error: "当前回合即将结束", code: "turn_not_running" });
+				await session.steer(content);
+				return { ok: true, turnId: target.id, delivery: "steer" as const };
+			} catch (error) {
+				return reply.code(409).send({ error: error instanceof Error ? error.message : String(error), code: "room_steer_failed" });
+			}
+		},
+	);
 
 	/** 取消尚未 durable 的排队输入（房间级；替代 Participant Agent API）。 */
 	app.post<{ Params: { id: string; sid: string; operationId: string }; Body: { action?: unknown } }>(
@@ -1036,8 +1167,8 @@ export function registerRoomsRoutes(
 		async (req, reply) => {
 			if (!roomRuntime) return reply.code(503).send({ error: "room session stores are not configured" });
 			if (req.body?.action !== "cancel") return reply.code(400).send({ error: "首期只支持 action=cancel", code: "invalid_action" });
-			const context = await teams.contextForRoomSession(req.params.sid);
-			if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+			const context = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!context) return;
 			try {
 				return { ok: true, ...(await roomRuntime.cancelQueuedInput(req.params.sid, req.params.operationId)) };
 			} catch (error) {
@@ -1051,8 +1182,8 @@ export function registerRoomsRoutes(
 		"/api/rooms/:id/sessions/:sid/turns/:turnId/close-unknown",
 		async (req, reply) => {
 			if (!roomRuntime) return reply.code(503).send({ error: "room session stores are not configured" });
-			const context = await teams.contextForRoomSession(req.params.sid);
-			if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+			const context = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!context) return;
 			const reason = typeof req.body?.reason === "string" && req.body.reason.trim() ? req.body.reason.trim() : "用户确认无活动执行";
 			try {
 				const projection = await roomRuntime.router.closeUnknown(req.params.sid, req.params.turnId, reason);
@@ -1063,21 +1194,112 @@ export function registerRoomsRoutes(
 		},
 	);
 
-	/** 房间实时频道：public events + participant_turn；不转发模型流式过程。 */
+	/**
+	 * 只读过程切片（方案 §4.6 过程抽屉双入口）：
+	 * - direct_chat 回合返回 delegationId（交由既有 delegation timeline 渲染）；
+	 * - Pi 原生 @worker / Manager 回合按 [fromEntryId, toEntryId] 切片返回本轮私有执行轨迹。
+	 */
+	app.get<{ Params: { id: string; sid: string; turnId: string } }>(
+		"/api/rooms/:id/sessions/:sid/turns/:turnId/process",
+		async (req, reply) => {
+			if (!roomTurns) return reply.code(503).send({ error: "room session stores are not configured" });
+			const context = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!context) return;
+			const turn = await roomTurns.get(req.params.sid, req.params.turnId);
+			if (!turn) return reply.code(404).send({ error: "participant turn not found", code: "turn_not_found" });
+			const participants = await teams.participantSessionsForRoom(req.params.sid);
+			const participant = participants.find((item) => item.agentSessionId === turn.agentSessionId);
+			if (!participant) return reply.code(404).send({ error: "participant not found in room session", code: "participant_not_found" });
+			const agentId = participant.agentId;
+			const agentConfig = await teams.getAgent(agentId);
+			const isNativePi = Boolean(agentConfig?.pinned || agentConfig?.invoke?.type === "pi" || agentConfig?.connector?.connectorId === "pi");
+			if (turn.execution?.kind === "direct_chat" || !isNativePi) {
+				return {
+					kind: "delegation_timeline" as const,
+					turnId: turn.id,
+					agentId,
+					agentSessionId: turn.agentSessionId,
+					...(turn.execution?.kind === "direct_chat" ? { delegationId: turn.execution.delegationId } : {}),
+					status: turn.status,
+					...(turn.durationMs !== undefined ? { durationMs: turn.durationMs } : {}),
+					...(turn.toolSummary ? { toolSummary: turn.toolSummary } : {}),
+				};
+			}
+			try {
+				// 只读读取分支：不触发 MCP/Extension 装配，也支持已 retired 的历史 ParticipantSession。
+				const branch = await sessions.readBranchReadOnly(turn.agentSessionId);
+				const startEntryId = turn.fromEntryId ?? turn.inputs[0]?.agentUserEntryId;
+				const startIdx = startEntryId ? branch.findIndex((entry) => entry.id === startEntryId) : -1;
+				if (startIdx < 0) {
+					// Fail-closed：找不到精确起点（尚未落盘或已被压缩）时绝不退化返回整条会话历史。
+					return {
+						kind: "agent_session" as const,
+						turnId: turn.id,
+						agentId,
+						agentSessionId: turn.agentSessionId,
+						status: turn.status,
+						sliceUnavailable: true,
+						...(turn.durationMs !== undefined ? { durationMs: turn.durationMs } : {}),
+						...(turn.toolSummary ? { toolSummary: turn.toolSummary } : {}),
+						messages: [],
+					};
+				}
+				let endIdx = turn.toEntryId ? branch.findIndex((entry) => entry.id === turn.toEntryId) : -1;
+				if (endIdx < startIdx) {
+					// 没记录 toEntryId（运行中或中断回合）时，截取到下一条非本回合 user entry 之前。
+					const turnUserIds = new Set(turn.inputs.map((item) => item.agentUserEntryId).filter((id): id is string => Boolean(id)));
+					let cursor = startIdx + 1;
+					while (cursor < branch.length) {
+						const entry = branch[cursor]!;
+						if (entry.type === "message" && entry.message?.role === "user" && !turnUserIds.has(entry.id)) break;
+						cursor += 1;
+					}
+					endIdx = cursor - 1;
+				}
+				const slice = branch.slice(startIdx, Math.max(startIdx, endIdx) + 1);
+				const messages = slice
+					.filter((entry): entry is Extract<SessionEntry, { type: "message" }> => entry.type === "message")
+					.map((entry) => {
+						const msg = entry.message as unknown as Record<string, unknown>;
+						return {
+							id: entry.id,
+							role: String(msg.role ?? ""),
+							content: "content" in msg ? msg.content : ("output" in msg ? msg.output : ""),
+							...(typeof msg.toolCallId === "string" ? { toolCallId: msg.toolCallId } : {}),
+							...(typeof msg.toolName === "string" ? { toolName: msg.toolName } : {}),
+							...(typeof msg.isError === "boolean" ? { isError: msg.isError } : {}),
+							...(typeof msg.stopReason === "string" ? { stopReason: msg.stopReason } : {}),
+							...(typeof msg.errorMessage === "string" ? { errorMessage: msg.errorMessage } : {}),
+							...(typeof msg.durationMs === "number" ? { durationMs: msg.durationMs } : {}),
+							...("details" in msg && msg.details !== undefined ? { details: msg.details } : {}),
+							timestamp: entry.timestamp,
+						};
+					});
+				return {
+					kind: "agent_session" as const,
+					turnId: turn.id,
+					agentId,
+					agentSessionId: turn.agentSessionId,
+					status: turn.status,
+					...(turn.durationMs !== undefined ? { durationMs: turn.durationMs } : {}),
+					...(turn.toolSummary ? { toolSummary: turn.toolSummary } : {}),
+					messages,
+				};
+			} catch (error) {
+				return reply.code(404).send({
+					error: error instanceof Error ? error.message : "无法读取该回合的私有执行过程",
+					code: "process_unavailable",
+				});
+			}
+		},
+	);
+
+	/** 房间实时频道（三平面事件流）：落定 room_event + participant_turn + 瞬时活流 participant_stream + execution_projection。 */
 	app.get<{ Params: { id: string; sid: string } }>(
 		"/api/rooms/:id/sessions/:sid/ws",
 		{ websocket: true },
 		async (socket: WebSocket, req) => {
-			const origin = req.headers.origin;
-			let sameOrigin = false;
-			if (origin) {
-				try { sameOrigin = new URL(origin).host === req.headers.host; }
-				catch { sameOrigin = false; }
-			}
-			if (origin && !sameOrigin) {
-				socket.close(1008, "origin not allowed");
-				return;
-			}
+			if (!assertWsOrigin(socket, req)) return;
 			if (!roomRuntime || !roomEvents) {
 				socket.close(1011, "room session stores are not configured");
 				return;
@@ -1099,14 +1321,36 @@ export function registerRoomsRoutes(
 			try {
 				const events = await roomEvents.read(req.params.sid);
 				const turns = await roomRuntime.turns.list(req.params.sid);
-				const activeTurn = turns.find((turn) => ["admitted", "running", "waiting_input", "reconciling", "unknown"].includes(turn.status));
+				const activeTurns = turns.filter((turn) => ACTIVE_TURN_STATUSES.has(turn.status)).map(publicTurn);
+				const allParticipants = await teams.participantSessionsForRoom(req.params.sid);
+				const managerParticipantSessionId = await teams.managerSessionForRoom(req.params.sid);
+				const executionProjections = await deriveRoomExecutionProjections(
+					{
+						...(invoker ? {
+							delegationsForManagerSession: (sessionId) => invoker.delegationsForManagerSession(sessionId),
+							interactionsForWindow: (windowId) => invoker.interactionsForWindow(windowId),
+						} : {}),
+						...(workStates ? { workStates } : {}),
+					},
+					{
+						roomId: req.params.id,
+						roomSessionId: req.params.sid,
+						...(managerParticipantSessionId ? { managerParticipantSessionId } : {}),
+						participants: allParticipants,
+						turns,
+					},
+				);
 				send({
 					type: "room_ready",
 					roomId: req.params.id,
 					roomSessionId: req.params.sid,
 					snapshot: {
 						events,
-						...(activeTurn ? { activeTurn: publicTurn(activeTurn) } : {}),
+						turns: turns.map(publicTurn),
+						...(activeTurns[0] ? { activeTurn: activeTurns[0] } : {}),
+						activeTurns,
+						liveStreams: roomRuntime.bus.liveStreams(req.params.sid),
+						executionProjections,
 						lastEventSeq: events.at(-1)?.seq ?? 0,
 					},
 				});
@@ -1118,29 +1362,13 @@ export function registerRoomsRoutes(
 		},
 	);
 
-	/** Fork 可选截断点：列出公开事件，UI 用于选择 throughEventSeq。 */
-	app.get<{ Params: { id: string; sid: string } }>("/api/rooms/:id/sessions/:sid/fork-targets", async (req, reply) => {
-		if (!roomEvents) return reply.code(503).send({ error: "room session stores are not configured" });
-		const context = await teams.contextForRoomSession(req.params.sid);
-		if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
-		let events;
-		try { events = await roomEvents.read(req.params.sid); }
-		catch (error) { return reply.code(503).send({ error: error instanceof Error ? error.message : String(error), code: "room_recovery_required" }); }
-		const targets = events.map((event) => ({
-			eventId: event.id, seq: event.seq, kind: event.kind, actor: event.actor,
-			contentPreview: event.content.slice(0, 160), createdAt: event.createdAt,
-			hasAttachments: Boolean(event.attachments?.length),
-		}));
-		return { roomSessionId: req.params.sid, lastEventSeq: events.at(-1)?.seq ?? 0, targets };
-	});
-
 	/** 从 RoomSession 的公开事件 fork 出新房间会话（新 Manager、不复制私有执行历史）。 */
 	app.post<{ Params: { id: string; sid: string }; Body: { throughEventSeq?: unknown; name?: unknown } }>(
 		"/api/rooms/:id/sessions/:sid/fork",
 		async (req, reply) => {
 			if (!roomEvents || !roomOperations) return reply.code(503).send({ error: "room session stores are not configured" });
-			const source = await teams.contextForRoomSession(req.params.sid);
-			if (!source || source.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+			const source = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!source) return;
 			const throughSeq = req.body?.throughEventSeq;
 			if (throughSeq !== undefined && (!Number.isInteger(throughSeq) || (throughSeq as number) < 1)) {
 				return reply.code(400).send({ error: "throughEventSeq 必须是正整数", code: "invalid_cutoff" });
@@ -1228,8 +1456,8 @@ export function registerRoomsRoutes(
 	app.post<{ Params: { id: string; sid: string }; Body: { goal?: unknown; completionBoundary?: unknown; reviewMode?: unknown; reviewerModel?: unknown } }>(
 		"/api/rooms/:id/sessions/:sid/goal",
 		async (req, reply) => {
-			const context = await teams.contextForRoomSession(req.params.sid);
-			if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
+			const context = await requireRoomSession(req.params.id, req.params.sid, reply);
+			if (!context) return;
 			if (!workStates) return reply.code(503).send({ error: "work state store is not configured" });
 			const key = req.headers["idempotency-key"];
 			if (typeof key !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/.test(key)) {
@@ -1268,41 +1496,6 @@ export function registerRoomsRoutes(
 			} catch (error) {
 				if (error instanceof WorkStateOperationConflictError) return reply.code(409).send({ error: error.message, code: error.code });
 				return reply.code(409).send({ error: error instanceof Error ? error.message : String(error), code: "goal_conflict" });
-			}
-		},
-	);
-
-	/** 显式把某个 Delegation 的执行过程分享为公共 artifact 事件。 */
-	app.post<{ Params: { id: string; sid: string }; Body: { delegationId?: unknown; name?: unknown } }>(
-		"/api/rooms/:id/sessions/:sid/process-share",
-		async (req, reply) => {
-			if (!roomEvents) return reply.code(503).send({ error: "room session stores are not configured" });
-			const context = await teams.contextForRoomSession(req.params.sid);
-			if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
-			const delegationId = typeof req.body?.delegationId === "string" ? req.body.delegationId.trim() : "";
-			if (!delegationId) return reply.code(400).send({ error: "delegationId 不能为空", code: "invalid_delegation" });
-			const participants = (await teams.participantSessionsForRoom(req.params.sid)).filter((participant) => participant.state === "active");
-			let owned = false;
-			if (invoker) {
-				for (const participant of participants) {
-					const delegations = await invoker.delegationsForManagerSession(participant.agentSessionId);
-					if (delegations.some((item) => item.id === delegationId)) { owned = true; break; }
-				}
-			}
-			if (!owned) return reply.code(404).send({ error: "Delegation 不属于该 RoomSession", code: "delegation_not_found" });
-			const name = typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim() : "执行过程";
-			try {
-				const event = await roomEvents.append(req.params.sid, {
-					id: randomUUID(), kind: "artifact", actor: { kind: "system" },
-					content: `分享了执行过程：${name}`, mentions: [],
-					artifactRefs: [{ name, path: delegationId, kind: "delegation" }],
-					createdAt: new Date().toISOString(),
-				});
-				await roomActivity?.record(req.params.sid, { eventId: event.id, at: event.createdAt, preview: event.content }).catch(() => undefined);
-				roomRuntime?.bus.publish(req.params.sid, { type: "room_event", event });
-				return reply.code(201).send({ event });
-			} catch (error) {
-				return reply.code(503).send({ error: error instanceof Error ? error.message : String(error), code: "room_recovery_required" });
 			}
 		},
 	);
@@ -1348,64 +1541,30 @@ export function registerRoomsRoutes(
 		};
 	});
 
-	/** 房间公开事件搜索（当前为线性扫描；后续可换索引）。 */
-	app.get<{ Params: { id: string; sid: string }; Querystring: { q?: string; limit?: string } }>(
-		"/api/rooms/:id/sessions/:sid/search",
-		async (req, reply) => {
-			if (!roomEvents) return reply.code(503).send({ error: "room session stores are not configured" });
-			const context = await teams.contextForRoomSession(req.params.sid);
-			if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found", code: "room_session_not_found" });
-			const query = req.query.q?.trim();
-			if (!query) return reply.code(400).send({ error: "q 不能为空", code: "invalid_query" });
-			const limit = Math.min(Math.max(Number(req.query.limit ?? 20) || 20, 1), 100);
-			let events;
-			try { events = await roomEvents.read(req.params.sid); }
-			catch (error) { return reply.code(503).send({ error: error instanceof Error ? error.message : String(error), code: "room_recovery_required" }); }
-			const needle = query.toLowerCase();
-			const hits = events
-				.filter((event) => event.content.toLowerCase().includes(needle)
-					|| event.attachments?.some((item) => item.name.toLowerCase().includes(needle))
-					|| (event.actor.kind === "agent" ? event.actor.agentId : "").toLowerCase().includes(needle))
-				.slice(0, limit)
-				.map((event) => ({
-					eventId: event.id, seq: event.seq, kind: event.kind, actor: event.actor,
-					content: event.content, createdAt: event.createdAt,
-					...(event.attachments?.length ? { attachments: event.attachments.map((item) => ({ name: item.name, mediaType: item.mediaType })) } : {}),
-				}));
-			return { roomSessionId: req.params.sid, query, hits, total: hits.length };
-		},
-	);
-
 	/** 最小 RoomSession 时间线：公共事件 + Turn 状态，不含私有执行记录。 */
 	app.get<{ Params: { id: string; sid: string } }>("/api/rooms/:id/sessions/:sid/timeline", async (req, reply) => {
 		if (!roomEvents || !roomTurns) return reply.code(503).send({ error: "room session stores are not configured" });
 		const context = await teams.contextForRoomSession(req.params.sid);
 		if (!context || context.window.id !== req.params.id) return reply.code(404).send({ error: "room session not found" });
+		if (roomRuntime) await roomRuntime.recoverPending(req.params.sid);
 		let events: RoomEvent[];
 		try { events = await roomEvents.read(req.params.sid); }
 		catch (error) {
 			if (error instanceof Error && error.name === "RoomSessionNotFoundError") events = [];
 			else return reply.code(503).send({ error: error instanceof Error ? error.message : String(error), code: "room_recovery_required" });
 		}
-		if (roomRuntime) await roomRuntime.recoverPending(req.params.sid);
 		let turns;
 		try { turns = await roomTurns.list(req.params.sid); }
 		catch (error) {
 			return reply.code(503).send({ error: error instanceof Error ? error.message : String(error), code: "room_recovery_required" });
 		}
-		const activeTurn = turns.find((turn) => ["admitted", "running", "waiting_input", "reconciling", "unknown"].includes(turn.status));
-		const participants = (await teams.participantSessionsForRoom(req.params.sid)).filter((participant) => participant.state === "active");
-		const publicTurns = turns.map((turn) => ({
-			id: turn.id,
-			agentSessionId: turn.agentSessionId,
-			sourceRoomEventId: turn.sourceRoomEventId,
-			status: turn.status,
-			publicProjectionState: turn.publicProjectionState,
-			...(turn.finalContent ? { finalContent: turn.finalContent } : {}),
-			createdAt: turn.createdAt,
-			updatedAt: turn.updatedAt,
-		}));
-		const publicActiveTurn = activeTurn ? publicTurns.find((turn) => turn.id === activeTurn.id) : undefined;
+		const activeTurnList = turns.filter((turn) => ACTIVE_TURN_STATUSES.has(turn.status));
+		const activeTurn = activeTurnList[0];
+		const allParticipants = await teams.participantSessionsForRoom(req.params.sid);
+		const participants = allParticipants.filter((participant) => participant.state === "active");
+		const publicTurns = turns.map(publicTurn);
+		const publicActiveTurns = activeTurnList.map(publicTurn);
+		const publicActiveTurn = publicActiveTurns[0];
 		let recoveryReason: string | undefined;
 		if (localFiles?.roomSessionsStatePath) {
 			try {
@@ -1418,12 +1577,43 @@ export function registerRoomsRoutes(
 		const activeParticipant = activeTurn ? participants.find((item) => item.agentSessionId === activeTurn.agentSessionId) : undefined;
 		const activeAgent = activeParticipant ? agentConfigs.get(activeParticipant.agentId) : undefined;
 		const activeNativePi = Boolean(activeAgent?.pinned || activeAgent?.invoke?.type === "pi" || activeAgent?.connector?.connectorId === "pi");
+		const busyAgentIds = activeTurnList
+			.map((turn) => participants.find((item) => item.agentSessionId === turn.agentSessionId)?.agentId)
+			.filter((id): id is string => Boolean(id));
+		const managerParticipantSessionId = await teams.managerSessionForRoom(req.params.sid);
+		const executionProjections = await deriveRoomExecutionProjections(
+			{
+				...(invoker ? {
+					delegationsForManagerSession: (sessionId) => invoker.delegationsForManagerSession(sessionId),
+					interactionsForWindow: (windowId) => invoker.interactionsForWindow(windowId),
+				} : {}),
+				...(workStates ? { workStates } : {}),
+			},
+			{
+				roomId: req.params.id,
+				roomSessionId: req.params.sid,
+				...(managerParticipantSessionId ? { managerParticipantSessionId } : {}),
+				participants: allParticipants,
+				turns,
+			},
+		);
+		const queuedInputs = activeTurnList.flatMap((turn) =>
+			turn.inputs.filter((item) => item.persistence === "pending").map((item) => ({
+				operationId: item.operationId,
+				turnId: turn.id,
+				sourceRoomEventId: item.sourceRoomEventId,
+				delivery: item.delivery,
+				persistence: item.persistence,
+			})),
+		);
 		return {
 			roomId: req.params.id,
 			roomSessionId: req.params.sid,
 			events,
 			turns: publicTurns,
 			...(publicActiveTurn ? { activeTurn: publicActiveTurn } : {}),
+			activeTurns: publicActiveTurns,
+			liveStreams: roomRuntime?.bus.liveStreams(req.params.sid) ?? [],
 			participants: participants.map((participant) => {
 				const agent = agentConfigs.get(participant.agentId);
 				return {
@@ -1434,18 +1624,16 @@ export function registerRoomsRoutes(
 					nativePi: Boolean(agent?.pinned || agent?.invoke?.type === "pi" || agent?.connector?.connectorId === "pi"),
 				};
 			}),
-			managerParticipantSessionId: (await teams.managerSessionForRoom(req.params.sid)) ?? null,
+			managerParticipantSessionId: managerParticipantSessionId ?? null,
 			lastEventSeq: events.at(-1)?.seq ?? 0,
-			executionProjections: [],
-			queuedInputs: activeTurn ? activeTurn.inputs.filter((item) => item.persistence === "pending").map((item) => ({
-				operationId: item.operationId, sourceRoomEventId: item.sourceRoomEventId,
-				delivery: item.delivery, persistence: item.persistence,
-			})) : [],
+			executionProjections,
+			queuedInputs,
 			activityRevision: roomActivity ? (await roomActivity.status(req.params.sid)).entry?.revision ?? 0 : 0,
 			capabilities: {
-				canSend: (!publicActiveTurn || activeNativePi) && !recoveryReason,
-				canStop: Boolean(publicActiveTurn),
+				canSend: !recoveryReason,
+				canStop: publicActiveTurns.length > 0,
 				busyInputModes: publicActiveTurn ? (activeNativePi ? ["followUp"] : ["nextTurn"]) : [],
+				busyAgentIds,
 				allowedMentions: window.members,
 				...(publicActiveTurn ? { activeParticipantTurnId: publicActiveTurn.id } : {}),
 				recoveryRequired: Boolean(recoveryReason),
@@ -1743,8 +1931,8 @@ export function registerRoomsRoutes(
 		}
 	});
 
-	/** 删除普通会话；执行记录仅可按 delegationId 查询。 */
-	app.delete<{ Params: { id: string; sid: string } }>(
+	/** 删除普通会话或群聊 RoomSession（群聊级联删除全部成员 Session，支持 ?abortActive=true 先停止再删）。 */
+	app.delete<{ Params: { id: string; sid: string }; Querystring: { abortActive?: string } }>(
 		"/api/rooms/:id/sessions/:sid",
 		async (req, reply) => {
 			try {
@@ -1759,31 +1947,52 @@ export function registerRoomsRoutes(
 						return reply.code(404).send({ error: "session not found in window" });
 					}
 					if (room.roomId !== req.params.id) return reply.code(404).send({ error: "room session not found" });
-					const activeTurn = (await roomTurns?.list(room.roomSessionId) ?? []).find((turn) =>
-						["admitted", "running", "waiting_input", "reconciling", "unknown"].includes(turn.status));
-					if (activeTurn) return reply.code(409).send({ error: `房间回合进行中，不能删除：${activeTurn.id}`, code: "room_turn_active" });
-					const participants = await teams.participantSessionsForRoom(room.roomSessionId);
-					// 先收敛各 Participant 的 Run/Delegation/审批；失败则不删任何文件。
-					if (invoker) {
-						for (const participant of participants) {
-							await invoker.closeManagerSession(participant.agentSessionId, async () => undefined, async () => undefined);
+					return await withRoomAdmissionLock(room.roomSessionId, async () => {
+						if (roomRuntime) await roomRuntime.recoverPending(room.roomSessionId);
+						const turns = await roomTurns?.list(room.roomSessionId) ?? [];
+						const unknownTurn = turns.find((turn) => turn.status === "unknown");
+						if (unknownTurn) {
+							return reply.code(409).send({ error: `房间存在未对账的未知回合（${unknownTurn.id}），请先确认无运行后再删除`, code: "room_turn_unknown" });
 						}
-					}
-					const { removed, blocked, agentSessionIds } = await teams.removeRoomSession(req.params.id, room.roomSessionId);
-					if (blocked) throw new Error(blocked);
-					if (!removed) throw new Error("session not found in window");
-					for (const agentSessionId of agentSessionIds) {
-						await sessions.remove(agentSessionId);
-						await workStates?.removeSession(agentSessionId);
-					}
-					if (roomEvents) await roomEvents.remove(room.roomSessionId);
-					else {
-						await roomTurns?.removeRoom(room.roomSessionId).catch(() => undefined);
-						await roomOperations?.removeRoom(room.roomSessionId).catch(() => undefined);
-					}
-					await roomActivity?.removeRoom(room.roomSessionId).catch(() => undefined);
-					if (localFiles?.attachmentRoot) await rm(path.join(localFiles.attachmentRoot, room.roomSessionId), { recursive: true, force: true });
-					return reply.code(204).send();
+						const activeTurns = turns.filter((turn) => ACTIVE_TURN_STATUSES.has(turn.status));
+						if (activeTurns.length > 0 && req.query.abortActive !== "true") {
+							return reply.code(409).send({ error: `房间回合进行中，不能删除：${activeTurns[0]!.id}`, code: "room_turn_active", activeTurnCount: activeTurns.length });
+						}
+						// 在任何破坏性 abort 之前校验最后一个 RoomSession 不可单独删除。
+						if ((owner.roomSessionIds ?? []).length <= 1) {
+							return reply.code(409).send({ error: "群聊至少保留一个会话；如需删除请删除整个群聊窗口", code: "last_room_session" });
+						}
+						if (activeTurns.length > 0) {
+							if (!roomRuntime) {
+								return reply.code(409).send({ error: `房间回合进行中，不能删除：${activeTurns[0]!.id}`, code: "room_turn_active", activeTurnCount: activeTurns.length });
+							}
+							await roomRuntime.abort(room.roomSessionId);
+						}
+						const participants = await teams.participantSessionsForRoom(room.roomSessionId);
+						// 先收敛各 Participant 的 Run/Delegation/审批；失败则不删任何文件。
+						if (invoker) {
+							for (const participant of participants) {
+								await invoker.closeManagerSession(participant.agentSessionId, async () => undefined, async () => undefined);
+							}
+						}
+						const { removed, blocked, agentSessionIds } = await teams.removeRoomSession(req.params.id, room.roomSessionId);
+						if (blocked) throw new Error(blocked);
+						if (!removed) throw new Error("session not found in window");
+						for (const agentSessionId of agentSessionIds) {
+							await sessions.remove(agentSessionId);
+							await workStates?.removeSession(agentSessionId);
+						}
+						roomRuntime?.bus.clearRoomStreams(room.roomSessionId);
+						await roomRuntime?.summaryCache.removeRoom(room.roomSessionId).catch(() => undefined);
+						if (roomEvents) await roomEvents.remove(room.roomSessionId);
+						else {
+							await roomTurns?.removeRoom(room.roomSessionId).catch(() => undefined);
+							await roomOperations?.removeRoom(room.roomSessionId).catch(() => undefined);
+						}
+						await roomActivity?.removeRoom(room.roomSessionId).catch(() => undefined);
+						if (localFiles?.attachmentRoot) await rm(path.join(localFiles.attachmentRoot, room.roomSessionId), { recursive: true, force: true });
+						return reply.code(204).send();
+					});
 				}
 				const located = await teams.contextForSession(req.params.sid);
 				if (!located || located.window.id !== owner.id) return reply.code(404).send({ error: "session not found in window" });

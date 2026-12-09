@@ -1,3 +1,5 @@
+import { DomainError } from "../platform/domain-error.js";
+
 export interface DiffLine {
 	kind: "same" | "add" | "del";
 	text: string;
@@ -16,11 +18,7 @@ export interface NoteDiff {
 	truncated: boolean;
 }
 
-export class KnowledgeDiffError extends Error {
-	constructor(readonly code: "too_large", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeDiffError extends DomainError<"too_large"> {}
 
 export const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_HUNKS = 200;

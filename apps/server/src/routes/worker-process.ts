@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { serializePiEvent } from "../pi-bridge/bridge.js";
 import type { WorkerProcessService } from "../agent-runtime/worker-process.js";
-import { config } from "../config.js";
+import { assertWsOrigin } from "../platform/route-helpers.js";
 import type { WorkStateStore } from "../store/work-state.js";
 
 type VerificationProjection = "not_required" | "unverified" | "pending" | "running" | "waiting_input" | "passed" | "failed" | "blocked" | "stale";
@@ -159,19 +159,7 @@ export function registerWorkerProcessRoutes(
 		"/api/delegations/:id/process/timeline/ws",
 		{ websocket: true },
 		async (socket, req) => {
-			const origin = req.headers.origin;
-			let sameOrigin = false;
-			if (origin) {
-				try {
-					sameOrigin = new URL(origin).host === req.headers.host;
-				} catch {
-					sameOrigin = false;
-				}
-			}
-			if (origin && !sameOrigin && !config.allowedOrigins.includes(origin)) {
-				socket.close(1008, "origin not allowed");
-				return;
-			}
+			if (!assertWsOrigin(socket, req)) return;
 			const info = await service.resolve(req.params.id);
 			if (!info) {
 				socket.close(4404, "delegation not found");
@@ -196,20 +184,7 @@ export function registerWorkerProcessRoutes(
 		"/api/delegations/:id/process/ws",
 		{ websocket: true },
 		async (socket, req) => {
-			// 与 chat.ts 的 WS 同源策略一致。
-			const origin = req.headers.origin;
-			let sameOrigin = false;
-			if (origin) {
-				try {
-					sameOrigin = new URL(origin).host === req.headers.host;
-				} catch {
-					sameOrigin = false;
-				}
-			}
-			if (origin && !sameOrigin && !config.allowedOrigins.includes(origin)) {
-				socket.close(1008, "origin not allowed");
-				return;
-			}
+			if (!assertWsOrigin(socket, req)) return;
 			if (req.query.scope !== undefined && req.query.scope !== "delegation" && req.query.scope !== "full") {
 				socket.close(1008, "invalid worker process scope");
 				return;

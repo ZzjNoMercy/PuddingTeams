@@ -755,7 +755,7 @@ test("T03: cold startup never imports a persisted bundled path before the curren
 	await registry.installOrUpdateFromDir(current);
 	assert.equal(existsSync(marker), false);
 	assert.equal(registry.get("conn-ext")?.loaded, true);
-	assert.ok(await registry.attestBundledDriver("conn-ext", drivers.create("conn-ext", "spawn")!));
+	assert.ok(drivers.create("conn-ext", "spawn"));
 });
 
 test("P4: 退出发行物的 bundled Extension 在启动时自动移除", async () => {
@@ -789,44 +789,11 @@ test("P4: 卸载——user 包删除 packages 目录；bundled 拒绝卸载", as
 	await assert.rejects(() => registry2.uninstall("conn-ext"), /不可卸载/);
 });
 
-test("T03: bundled Driver attestation follows loaded factory generation and package bytes", async () => {
-	const dir = freshDir("pt-bundled-attestation-");
-	const packageDir = writeExtension(path.join(dir, "bundled"), connectorManifest(), CONNECTOR_ENTRY);
-	const drivers = new DriverRegistry();
-	const registry = new ExtensionRegistry(path.join(dir, "registry"), new ExtensionCatalog(), drivers);
+test("bundled extension rejects symlink entries in package digest", async () => {
+	const dir = freshDir("pt-bundled-symlink-");
+	const registry = new ExtensionRegistry(path.join(dir, "registry"), new ExtensionCatalog(), new DriverRegistry());
 	await registry.init();
-	await registry.installOrUpdateFromDir(packageDir);
-	const first = drivers.create("conn-ext", "spawn");
-	assert.ok(first);
-	const firstDigest = await registry.attestBundledDriver("conn-ext", first);
-	assert.match(firstDigest ?? "", /^[a-f0-9]{64}$/);
-	assert.equal(await registry.attestBundledDriver("conn-ext", { ...first }), undefined, "self-reported Driver shape is not provenance");
-	writeFileSync(path.join(packageDir, "index.mjs"), `${CONNECTOR_ENTRY}\n// changed package bytes\n`);
-	assert.equal(await registry.attestBundledDriver("conn-ext", first), undefined, "changed bytes invalidate the active package");
-	await registry.installOrUpdateFromDir(packageDir);
-	const second = drivers.create("conn-ext", "spawn");
-	assert.ok(second);
-	const secondDigest = await registry.attestBundledDriver("conn-ext", second);
-	assert.match(secondDigest ?? "", /^[a-f0-9]{64}$/);
-	assert.notEqual(secondDigest, firstDigest);
-	assert.equal(await registry.attestBundledDriver("conn-ext", first), undefined, "old factory instance is stale");
-	drivers.registerFactory("conn-ext", () => second, "conn-ext");
-	assert.equal(await registry.attestBundledDriver("conn-ext", second), undefined, "out-of-band factory replacement is not trusted");
 	const linked = writeExtension(path.join(dir, "linked"), connectorManifest(), CONNECTOR_ENTRY);
 	symlinkSync(path.join(linked, "index.mjs"), path.join(linked, "other.mjs"));
 	await assert.rejects(() => registry.installOrUpdateFromDir(linked), /unsupported package entry/, "a symlink cannot disappear from the package digest");
-});
-
-test("T03: loading developer code permanently taints compile attestation until process restart", async () => {
-	const dir = freshDir("pt-compile-process-taint-");
-	const drivers = new DriverRegistry();
-	const registry = new ExtensionRegistry(path.join(dir, "registry"), new ExtensionCatalog(), drivers);
-	await registry.init({ developerMode: true });
-	await registry.installOrUpdateFromDir(writeExtension(path.join(dir, "bundled"), connectorManifest(), CONNECTOR_ENTRY));
-	const driver = drivers.create("conn-ext", "spawn")!;
-	assert.ok(await registry.attestBundledDriver("conn-ext", driver));
-	await registry.installUserPackage(writeExtension(path.join(dir, "user"), capabilityManifest(), CAPABILITY_ENTRY));
-	assert.equal(await registry.attestBundledDriver("conn-ext", driver), undefined);
-	await registry.setDeveloperMode(false);
-	assert.equal(await registry.attestBundledDriver("conn-ext", driver), undefined, "unregister cannot undo code already executed in this process");
 });

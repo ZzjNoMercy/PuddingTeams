@@ -41,8 +41,9 @@ async function fixture(generate?: ConstructorParameters<typeof WikiCuratorServic
 	const runtime = new KnowledgeRuntimeService({ teams, bindings, acceptance, objects, selections, stateDir: path.join(root, "state"), cacheDir: path.join(root, "cache") });
 	const jobs = new CuratorJobStore(path.join(root, "state")), reviews = new ReviewStore(path.join(root, "reviews"));
 	const service = new WikiCuratorService({ jobs, bindings, acceptance, objects, reviews, runtime, teams, sources, cacheDir: path.join(root, "cache"),
-		extractImage, notify, workerTimeoutMs, generate: generate ?? (async (job, _surface, submit) => {
-			await submit.execute("submit", { pages: [{ path: "note.md", content: `---\nsources: [${job.sources[0]!.id}]\n---\n# 记录\n${job.task}\n`, reason: "整理用户原话" }] }, undefined, undefined, {} as never);
+		extractImage, notify, workerTimeoutMs, generate: generate ?? (async (job, _surface, submit, workspace) => {
+			await workspace.write("library/note.md", `---\nsources: [${job.sources[0]!.id}]\n---\n# 记录\n${job.task}\n`);
+			await submit.execute("submit", { summary: "整理用户原话" }, undefined, undefined, {} as never);
 		}) });
 	const publisher = new MarkdownWikiPublisher({ bindings, reviews, objects, acceptance, journal: new PublishJournal(path.join(root, "operations")),
 		observation: new KnowledgeObservationService(acceptance, { objects }), searchIndex: new KnowledgeSearchIndex(path.join(root, "cache"), objects), operationsDir: path.join(root, "operations") });
@@ -68,12 +69,15 @@ test("聊天Wiki由当前Worker提交候选；准备重放不新增任务，后�
 	try {
 		assert(!worker.tools.some(tool => tool.name === "knowledge_request_curation"));
 		const prepare = worker.tools.find(tool => tool.name === "knowledge_prepare_candidate")!;
+		const read = worker.tools.find(tool => tool.name === "knowledge_task_read")!;
+		const write = worker.tools.find(tool => tool.name === "knowledge_task_write")!;
 		const submit = worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!;
-		await assert.rejects(submit.execute("premature", { bindingId: f.binding.id, pages: [] }, undefined, undefined, {} as never), /先调用/);
+		await assert.rejects(submit.execute("premature", { bindingId: f.binding.id }, undefined, undefined, {} as never), /先调用/);
 		const first = await prepare.execute("prepare-1", { bindingId: f.binding.id, task: "整理事实" }, undefined, undefined, {} as never);
 		const payload = JSON.parse((first.content[0] as { text: string }).text);
 		assert.equal(payload.status, "running"); assert.match(payload.message, /当前对话正在整理/);
-		assert.equal(payload.context.sources[0].content, "冻结用户事实");
+		const sourceId = payload.task.allowedSourceIds[0] as string;
+		assert.equal(JSON.parse((await read.execute("read-src", { path: `sources/${sourceId}.md` }, undefined, undefined, {} as never)).content[0]!.type === "text" ? ((await read.execute("read-src-2", { path: `sources/${sourceId}.md` }, undefined, undefined, {} as never)).content[0] as { text: string }).text : "{}").content, "冻结用户事实");
 		await prepare.execute("prepare-2", { bindingId: f.binding.id, task: "模型重新措辞" }, undefined, undefined, {} as never);
 		assert.equal((await f.jobs.list()).length, 1);
 		const job = (await f.jobs.list())[0]!;
@@ -83,11 +87,12 @@ test("聊天Wiki由当前Worker提交候选；准备重放不新增任务，后�
 		assert.equal(live.executionMode, "worker"); assert.match(live.nextAction, /来源聊天/); assert.doesNotMatch(live.nextAction, /后台/);
 		await f.service.run(job.id); await f.service.waitForIdle();
 		assert.equal(generated, 0, "Worker模式不能启动后台Curator会话");
-		const content = `---\nsources: [${payload.context.sources[0].id}]\n---\n# 事实\n冻结用户事实\n`;
-		const outcome = await submit.execute("submit-current", { bindingId: f.binding.id, pages: [{ path: "fact.md", content, reason: "采纳用户事实" }] }, undefined, undefined, {} as never);
+		const content = `---\nsources: [${sourceId}]\n---\n# 事实\n冻结用户事实\n`;
+		await write.execute("write-fact", { path: "library/fact.md", content }, undefined, undefined, {} as never);
+		const outcome = await submit.execute("submit-current", { bindingId: f.binding.id, summary: "采纳用户事实" }, undefined, undefined, {} as never);
 		const receipt = JSON.parse((outcome.content[0] as { text: string }).text);
-		assert.equal(receipt.status, "pending_review"); assert.ok(receipt.reviewUrl);
-		// 提交后留一轮给同一 Agent 调 knowledge_publish_candidate；不发布则下一轮停。
+		assert.equal(receipt.results[0].status, "pending_review"); assert.ok(receipt.results[0].reviewUrl);
+		// 提交后留一轮给同一 Agent 调 knowledge_publish_task；不发布则下一轮停。
 		assert.equal(await worker.workerExecution!.shouldStop(), false);
 		assert.equal(await worker.workerExecution!.shouldStop(), true);
 		assert.equal((await worker.workerExecution!.finish("worker_no_submission"))?.status, "completed");
@@ -112,22 +117,24 @@ test("模型代批工具：只批准本会话候选，返回 Publisher 回执并
 			replayed: false, publish: { accepted: true } };
 	});
 	try {
-		const publish = worker.tools.find(tool => tool.name === "knowledge_publish_candidate")!;
+		const publish = worker.tools.find(tool => tool.name === "knowledge_publish_task")!;
 		await assert.rejects(publish.execute("publish-early", { batchId: "missing" }, undefined, undefined, {} as never), /不属于当前会话/);
 		const prepared = await worker.tools.find(tool => tool.name === "knowledge_prepare_candidate")!
 			.execute("prepare", { bindingId: f.binding.id, task: "整理事实" }, undefined, undefined, {} as never);
-		const context = JSON.parse((prepared.content[0] as { text: string }).text);
-		const content = `---\nsources: [${context.context.sources[0].id}]\n---\n# 事实\n冻结事实\n`;
+		const prep = JSON.parse((prepared.content[0] as { text: string }).text);
+		const content = `---\nsources: [${prep.task.allowedSourceIds[0]}]\n---\n# 事实\n冻结事实\n`;
+		await worker.tools.find(tool => tool.name === "knowledge_task_write")!
+			.execute("write", { path: "library/fact.md", content }, undefined, undefined, {} as never);
 		const submitted = await worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!
-			.execute("submit", { bindingId: f.binding.id, pages: [{ path: "fact.md", content, reason: "采纳事实" }] }, undefined, undefined, {} as never);
+			.execute("submit", { bindingId: f.binding.id, summary: "采纳事实" }, undefined, undefined, {} as never);
 		const batchId = (submitted.details as { batchId?: string }).batchId!;
 		assert.ok(batchId);
 		const result = await publish.execute("publish", { batchId, reason: "来源已核对" }, undefined, undefined, {} as never);
 		const payload = JSON.parse((result.content[0] as { text: string }).text);
-		assert.equal(payload.publish.accepted, true);
-		assert.equal(payload.status, "published");
-		assert.match(payload.message, /已按固定候选发布/);
-		assert.deepEqual(approved, [{ id: payload.jobId, reason: "来源已核对" }]);
+		assert.equal(payload.results[0].publish.accepted, true);
+		assert.equal(payload.results[0].status, "published");
+		assert.match(payload.message, /已发布/);
+		assert.deepEqual(approved, [{ id: payload.results[0].jobId, reason: "来源已核对" }]);
 	} finally { await worker.workerExecution!.finish("cancelled"); await rm(f.root, { recursive: true, force: true }); }
 });
 
@@ -142,13 +149,13 @@ test("file as API：任务目录写候选、薄提交扫描并冻结，提交后
 		const target = payload.task.targets.find((entry: { bindingId: string }) => entry.bindingId === f.binding.id);
 		assert.ok(target.library.startsWith(payload.task.root));
 		assert.equal(path.dirname(target.library), path.join(payload.task.root, "targets", f.binding.id));
-		assert.deepEqual(payload.task.allowedSourceIds, [payload.context.sources[0].id]);
-		assert.equal(payload.task.sourcesManifest[0].file, `sources/${payload.context.sources[0].id}.md`);
-		assert.equal(await readFile(path.join(payload.task.sources, `${payload.context.sources[0].id}.md`), "utf8"), "冻结事实");
+		assert.equal(payload.task.allowedSourceIds.length, 1);
+		const sourceId = payload.task.allowedSourceIds[0] as string;
+		assert.equal(payload.task.sourcesManifest[0].file, `sources/${sourceId}.md`);
+		assert.equal(await readFile(path.join(payload.task.sources, `${sourceId}.md`), "utf8"), "冻结事实");
 		const write = worker.tools.find(tool => tool.name === "knowledge_task_write")!;
 		const read = worker.tools.find(tool => tool.name === "knowledge_task_read")!;
 		const submit = worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!;
-		const sourceId = payload.context.sources[0].id as string;
 		const content = `---\nsources: [${sourceId}]\n---\n# 文件候选\n冻结事实\n`;
 		// 越界与只读区拒绝
 		await assert.rejects(write.execute("escape", { path: "../outside.md", content }, undefined, undefined, {} as never), /越出|无效/);
@@ -236,7 +243,7 @@ test("聊天宿主deadline直接落超时终态，无需等待Worker停止；迟
 		assert.equal(job.failureCode, "model_timeout"); assert.equal(job.status, "failed");
 		assert.match(curatorJobFeedback(job).message, /返回来源对话/);
 		await assert.rejects(f.service.retry("owner", job.id, "retry-worker"), /返回来源对话/);
-		await assert.rejects(worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!.execute("late", { bindingId: f.binding.id, pages: [] }, undefined, undefined, {} as never), /model_timeout|不在运行/);
+		await assert.rejects(worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!.execute("late", { bindingId: f.binding.id }, undefined, undefined, {} as never), /model_timeout|不在运行/);
 		assert.equal((await worker.workerExecution!.finish("cancelled"))?.errorCode, "model_timeout");
 		assert.deepEqual(await f.reviews.list(), []);
 	} finally { await worker.workerExecution!.finish("cancelled"); await rm(f.root, { recursive: true, force: true }); }
@@ -356,10 +363,12 @@ const extractFixture: NonNullable<ConstructorParameters<typeof WikiCuratorServic
 
 test("Curator原图随采用页固定；未采纳/无变化页的图片不入发布包", async () => {
 	let firstContent = "", mode = "first";
-	const f = await fixture(async (job, _surface, submit) => {
+	const f = await fixture(async (job, _surface, submit, workspace) => {
 		const image = job.sources.find(source => source.kind === "image")!, text = job.sources.find(source => source.kind === "text")!;
 		const content = mode === "first" ? `---\nsources: [${text.id}, ${image.id}]\n---\n# 原图事实\n` : firstContent;
-		await submit.execute("submit", { pages: [{ path: "facts/nested/page.md", content, reason: "采纳首图" }, ...(mode === "first" ? [] : [{ path: "new.md", content: `---\nsources: [${text.id}]\n---\n# 仅文字新页\n`, reason: "文字新增" }])] }, undefined, undefined, {} as never);
+		await workspace.write("library/facts/nested/page.md", content);
+		if (mode !== "first") await workspace.write("library/new.md", `---\nsources: [${text.id}]\n---\n# 仅文字新页\n`);
+		await submit.execute("submit", { summary: "采纳首图" }, undefined, undefined, {} as never);
 	}, extractFixture);
 	try {
 		const unused = Buffer.concat([assetPng, Buffer.from("unused")]);
@@ -385,9 +394,12 @@ test("Curator原图随采用页固定；未采纳/无变化页的图片不入发
 
 test("历史原图只读取该固定版本实际引用的审核bytes，磁盘变异不污染历史，撤权拒绝", async () => {
 	const owner = localViewerIdentity().user.id;
-	const f = await fixture(async (job, _surface, submit) => {
+	const f = await fixture(async (job, _surface, submit, workspace) => {
 		const images = job.sources.filter(source => source.kind === "image");
-		await submit.execute("submit", { pages: images.map((source, index) => ({ path: `facts/${index}.md`, content: `---\nsources: [${source.id}]\n---\n# 页面${index}\n`, reason: "独立采纳原图" })) }, undefined, undefined, {} as never);
+		for (const [index, source] of images.entries()) {
+			await workspace.write(`library/facts/${index}.md`, `---\nsources: [${source.id}]\n---\n# 页面${index}\n`);
+		}
+		await submit.execute("submit", { summary: "独立采纳原图" }, undefined, undefined, {} as never);
 	}, extractFixture, owner);
 	const app = Fastify();
 	registerKnowledgeRoutes(app, f.bindings, { objects: f.objects, acceptance: f.acceptance, history: f.history, reviews: f.reviews, observation: new KnowledgeObservationService(f.acceptance, { objects: f.objects }), searchIndex: new KnowledgeSearchIndex(path.join(f.root, "cache"), f.objects) });
@@ -412,12 +424,13 @@ test("历史原图只读取该固定版本实际引用的审核bytes，磁盘变
 });
 
 test("聊天固定sourceIDs进入Curator，模型任务独立于用户原话；请求重放与撤权均守边界", async () => {
-	const f = await fixture(async (job, _surface, submit) => {
+	const f = await fixture(async (job, _surface, submit, workspace) => {
 		assert.equal(job.task, "模型整理任务：错误日期10月30日");
 		assert.equal(job.sources.length, 1);
 		const source = await f.sources.readText("owner", job.sources[0]!.id);
 		assert.equal(source.text, "用户原话：真实日期10月23日");
-		await submit.execute("submit", { pages: [{ path: "fact.md", content: `---\nsources: [${job.sources[0]!.id}]\n---\n${source.text}\n`, reason: "仅固定用户素材作事实" }] }, undefined, undefined, {} as never);
+		await workspace.write("library/fact.md", `---\nsources: [${job.sources[0]!.id}]\n---\n${source.text}\n`);
+		await submit.execute("submit", { summary: "仅固定用户素材作事实" }, undefined, undefined, {} as never);
 	});
 	try {
 		const intake = new ChatKnowledgeIntake({ stateDir: path.join(f.root, "state"), sources: f.sources });
@@ -495,9 +508,10 @@ test("来源会话删除后拒绝与审批来源可读取，重启不依赖会�
 
 test("候选不覆盖未采纳外部文件，不允许伪造来源或越界路径", async () => {
 	for (const violation of ["external", "source", "path"]) {
-		const f = await fixture(async (job, _surface, submit) => {
-			const pages = [{ path: violation === "path" ? "../outside.md" : "note.md", content: `---\nsources: [${violation === "source" ? "invented" : job.sources[0]!.id}]\n---\n更新`, reason: "test" }];
-			await submit.execute("submit", { pages }, undefined, undefined, {} as never);
+		const f = await fixture(async (job, _surface, submit, workspace) => {
+			const target = violation === "path" ? "library/../outside.md" : "library/note.md";
+			await workspace.write(target, `---\nsources: [${violation === "source" ? "invented" : job.sources[0]!.id}]\n---\n更新`);
+			await submit.execute("submit", { summary: "test" }, undefined, undefined, {} as never);
 		});
 		try {
 			if (violation === "external") await writeFile(path.join(f.vault, "note.md"), "外部未采纳资料");
@@ -523,8 +537,9 @@ test("PDF原件保留但未提取不得生成候选", async () => {
 
 test("并发提交只有一个固定候选，跨数据库崩溃按同一manifest恢复", async () => {
 	let outcomes: PromiseSettledResult<unknown>[] = [];
-	const f = await fixture(async (job, _surface, submit) => {
-		outcomes = await Promise.allSettled(["候选A", "候选B"].map((text) => submit.execute("submit", { pages: [{ path: "note.md", content: `---\nsources: [${job.sources[0]!.id}]\n---\n${text}`, reason: text }] }, undefined, undefined, {} as never)));
+	const f = await fixture(async (job, _surface, submit, workspace) => {
+		await workspace.write("library/note.md", `---\nsources: [${job.sources[0]!.id}]\n---\n候选A`);
+		outcomes = await Promise.allSettled(["候选A", "候选B"].map((text) => submit.execute("submit", { summary: text }, undefined, undefined, {} as never)));
 	});
 	try {
 		const { job } = await f.service.create({ ownerId: "owner", operationId: "race", bindingId: f.binding.id, agentId: "wiki", task: "facts" });
@@ -554,9 +569,10 @@ test("运行中取消使迟到提交失败，操作契约新增或变更使候�
 	for (const mode of ["cancel", "contract"]) {
 		let resume!: () => void, started!: () => void;
 		const gate = new Promise<void>((resolve) => { resume = resolve; }), entered = new Promise<void>((resolve) => { started = resolve; });
-		const f = await fixture(async (job, _surface, submit) => {
+		const f = await fixture(async (job, _surface, submit, workspace) => {
 			started(); await gate;
-			await submit.execute("submit", { pages: [{ path: "note.md", content: `---\nsources: [${job.sources[0]!.id}]\n---\nfact`, reason: "facts" }] }, undefined, undefined, {} as never);
+			await workspace.write("library/note.md", `---\nsources: [${job.sources[0]!.id}]\n---\nfact`);
+			await submit.execute("submit", { summary: "facts" }, undefined, undefined, {} as never);
 		});
 		try {
 			const { job } = await f.service.create({ ownerId: "owner", operationId: mode, bindingId: f.binding.id, agentId: "wiki", task: "facts" });
@@ -575,9 +591,10 @@ test("运行中取消使迟到提交失败，操作契约新增或变更使候�
 
 test("更新保留该页真实历史来源，历史来源不授予其他页凭空引用", async () => {
 	for (const mode of ["preserve", "forge"]) {
-		const f = await fixture(async (job, _surface, submit) => {
+		const f = await fixture(async (job, _surface, submit, workspace) => {
 			const id = job.historicalSources![0]!.id;
-			await submit.execute("submit", { pages: [{ path: mode === "preserve" ? "note.md" : "other.md", content: `---\nsources: [${id}]\n---\n保留历史事实并修订标题`, reason: "修订" }] }, undefined, undefined, {} as never);
+			await workspace.write(mode === "preserve" ? "library/note.md" : "library/other.md", `---\nsources: [${id}]\n---\n保留历史事实并修订标题`);
+			await submit.execute("submit", { summary: "修订" }, undefined, undefined, {} as never);
 		});
 		try {
 			const old = await f.sources.createText("owner", "已审核历史事实");
@@ -609,13 +626,14 @@ test("固定契约随审核冻结，候选不能改写AGENTS，批准后契约�
 });
 
 test("历史已采纳来源版本离开实时账本后，仍沿实际发布receipt保留引用", async () => {
-	const f = await fixture(async (job, surface, submit) => {
+	const f = await fixture(async (job, surface, submit, workspace) => {
 		let sourceId: string;
 		if (job.task === "first") {
 			const read = await surface.tools.find((tool) => tool.name === "knowledge_read")!.execute("read", { bindingId: job.targetBindingId, noteRef: "source.md" }, undefined, undefined, {} as never);
 			sourceId = JSON.parse((read.content[0] as { text: string }).text).noteRef;
 		} else sourceId = job.historicalAcceptedSources![0]!.id;
-		await submit.execute("submit", { pages: [{ path: "output.md", content: `---\nsources: [${sourceId}]\n---\n${job.task}`, reason: "保留已核实来源" }] }, undefined, undefined, {} as never);
+		await workspace.write("library/output.md", `---\nsources: [${sourceId}]\n---\n${job.task}`);
+		await submit.execute("submit", { summary: "保留已核实来源" }, undefined, undefined, {} as never);
 	});
 	try {
 		const firstSource = await f.objects.put(Buffer.from("# source v1"));
@@ -711,8 +729,8 @@ test("整理与 Wiki 管理员解耦：管理员停用时后台与会话内（wo
   const prepared = await prepare.execute("prepare", { bindingId: f.binding.id, task: "记录饮食偏好" }, undefined, undefined, {} as never);
   assert.equal(JSON.parse((prepared.content[0] as { text: string }).text).status, "running");
   const submit = worker.tools.find(tool => tool.name === "knowledge_submit_candidate")!;
-  const submitted = await submit.execute("submit", { bindingId: f.binding.id, pages: [] }, undefined, undefined, {} as never);
-  assert.equal(JSON.parse((submitted.content[0] as { text: string }).text).status, "no_changes");
+  const submitted = await submit.execute("submit", { bindingId: f.binding.id }, undefined, undefined, {} as never);
+  assert.equal(JSON.parse((submitted.content[0] as { text: string }).text).results[0].status, "no_changes");
  } finally { await f.service.waitForIdle(); await rm(f.root, { recursive: true, force: true }); }
 });
 
@@ -720,9 +738,10 @@ test("整理与 Wiki 管理员解耦：管理员停用时后台与会话内（wo
 test("知识整理状态查询只读：运行中不重建Job，终态与审核链接实时读取，跨owner或挂载不可见", async () => {
  let release!: () => void;
  const gate = new Promise<void>(resolve => { release = resolve; });
- const f = await fixture(async (job, _surface, submit) => {
+ const f = await fixture(async (job, _surface, submit, workspace) => {
   await gate;
-  await submit.execute("submit", { pages: [{ path: "fact.md", content: `---\nsources: [${job.sources[0]!.id}]\n---\n事实`, reason: "获准来源" }] }, undefined, undefined, {} as never);
+  await workspace.write("library/fact.md", `---\nsources: [${job.sources[0]!.id}]\n---\n事实`);
+  await submit.execute("submit", { summary: "获准来源" }, undefined, undefined, {} as never);
  });
  try {
   const scope = { ownerId: "owner", windowId: "window", sessionId: "status-test", contextKey: "session:status-test" };
@@ -759,12 +778,18 @@ test("知识整理状态查询只读：运行中不重建Job，终态与审核�
 
 
 test("根绑定Wiki布局：控制页不越区，原图和相对引用与页面同在wiki下发布", async () => {
- const f = await fixture(async (job, _surface, submit) => {
+ const f = await fixture(async (job, _surface, submit, workspace) => {
   const image = job.sources.find(source => source.kind === "image")!;
-  await assert.rejects(submit.execute("outside", { pages: [{ path: "index.md", content: "# 错误位置", reason: "测试" }] }, undefined, undefined, {} as never), /控制页必须位于内容区/);
+  await workspace.write("library/index.md", "# 错误位置");
+  await assert.rejects(submit.execute("outside", { summary: "测试" }, undefined, undefined, {} as never), /控制页必须位于内容区/);
+  await workspace.discard("library/index.md");
   const content = `---\ntype: fact\ntitle: 图片事实\nsources: [${image.id}]\n---\n# 图片事实\n原图事实`;
-  await assert.rejects(submit.execute("double", { pages: [{ path: "wiki/wiki/facts/image.md", content, reason: "测试" }] }, undefined, undefined, {} as never), /invalid_directory/);
-  await submit.execute("valid", { pages: [{ path: "wiki/facts/image.md", content, reason: "图片来源" }, { path: "wiki/log.md", content: "# 日志\n新增图片事实", reason: "记录" }] }, undefined, undefined, {} as never);
+  await workspace.write("library/wiki/wiki/facts/image.md", content);
+  await assert.rejects(submit.execute("double", { summary: "测试" }, undefined, undefined, {} as never), /invalid_directory/);
+  await workspace.discard("library/wiki/wiki/facts/image.md");
+  await workspace.write("library/wiki/facts/image.md", content);
+  await workspace.write("library/wiki/log.md", "# 日志\n新增图片事实");
+  await submit.execute("valid", { summary: "图片来源" }, undefined, undefined, {} as never);
  }, extractFixture);
  try {
   await mkdir(path.join(f.vault, "wiki")); await writeFile(path.join(f.vault, "wiki", "index.md"), "# Wiki");
@@ -807,15 +832,17 @@ test("重建聊天整理工具恢复原任务和冻结来源，错误jobId可纠
 		assert.equal(context.curationTasks[0].jobId, original.id); assert.equal(context.curationTasks[0].resumable, true);
 		await assert.rejects(exec(restored, "knowledge_prepare_candidate", { bindingId: f.binding.id, jobId: "wrong" }), /不属于/);
 		const payload = await exec(restored, "knowledge_prepare_candidate", { bindingId: f.binding.id, jobId: original.id });
-		assert.equal(payload.jobId, original.id); assert.equal(payload.recoveryRevision, 1); assert.equal(payload.context.task, original.task);
-		assert.match(payload.context.sources[0].content, /刘大强.*周泽宇/);
-		assert.equal(payload.context.sources[0].id, original.sources[0]!.id); assert.equal(payload.context.sources[0].createdAt, original.sources[0]!.createdAt);
+		assert.equal(payload.jobId, original.id); assert.equal(payload.recoveryRevision, 1);
+		assert.deepEqual(payload.task.allowedSourceIds, [original.sources[0]!.id]);
+		assert.match((await exec(restored, "knowledge_task_read", { path: "task.md" })).content, new RegExp(original.task.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.match((await exec(restored, "knowledge_task_read", { path: `sources/${original.sources[0]!.id}.md` })).content, /刘大强.*周泽宇/);
 		const content = `---\nsources: [${original.sources[0]!.id}]\n---\n# 饭局\n2026-10-03 20:00，北京，刘大强、周泽宇与用户。\n`;
-		const submitted = await exec(restored, "knowledge_submit_candidate", { bindingId: f.binding.id, pages: [{ path: "dinner.md", content, reason: "原饭局" }] });
-		assert.equal(submitted.status, "pending_review"); assert.ok(submitted.reviewUrl); await restored.workerExecution!.finish("worker_no_submission");
+		await exec(restored, "knowledge_task_write", { path: "library/dinner.md", content });
+		const submitted = await exec(restored, "knowledge_submit_candidate", { bindingId: f.binding.id, summary: "原饭局" });
+		assert.equal(submitted.results[0].status, "pending_review"); assert.ok(submitted.results[0].reviewUrl); await restored.workerExecution!.finish("worker_no_submission");
 		const replay = await make(f.restartService(), "after-review", "继续");
 		const again = await exec(replay, "knowledge_prepare_candidate", { bindingId: f.binding.id, jobId: original.id });
-		assert.equal(again.status, "pending_review"); assert.equal(again.context, undefined);
+		assert.equal(again.status, "pending_review"); assert.equal(again.task, undefined);
 		assert.equal((await f.jobs.list()).length, 1); assert.equal((await f.reviews.list()).length, 1); assert.deepEqual(await readdir(f.vault), []);
 	} finally { for (const w of surfaces) await w.workerExecution!.finish("cancelled"); await rm(f.root, { recursive: true, force: true }); }
 });
@@ -852,12 +879,16 @@ test("恢复仍校验原基线，新消息不会自动吸收旧失败任务来�
 		await writeFile(path.join(f.vault, "note.md"), "外部新事实");
 		const resumed = await make("continue", "继续");
 		await resumed.tools.find(t => t.name === "knowledge_prepare_candidate")!.execute("prepare", { bindingId: f.binding.id, jobId: original.job.id }, undefined, undefined, {} as never);
-		await assert.rejects(resumed.tools.find(t => t.name === "knowledge_submit_candidate")!.execute("submit", { bindingId: f.binding.id, pages: [{ path: "note.md", content: `---\nsources: [${original.job.sources[0]!.id}]\n---\n覆盖`, reason: "旧任务" }] }, undefined, undefined, {} as never), /基线|磁盘|未采纳/);
+		await resumed.tools.find(t => t.name === "knowledge_task_write")!.execute("write", { path: "library/note.md", content: `---\nsources: [${original.job.sources[0]!.id}]\n---\n覆盖` }, undefined, undefined, {} as never);
+		await assert.rejects(resumed.tools.find(t => t.name === "knowledge_submit_candidate")!.execute("submit", { bindingId: f.binding.id, summary: "旧任务" }, undefined, undefined, {} as never), /基线|磁盘|未采纳/);
 		assert.equal(await readFile(path.join(f.vault, "note.md"), "utf8"), "外部新事实");
 		const fresh = await make("new-material", "新的独立事实");
 		const result = await fresh.tools.find(t => t.name === "knowledge_prepare_candidate")!.execute("new", { bindingId: f.binding.id, task: "新目标" }, undefined, undefined, {} as never);
 		const block = result.content.find(b => b.type === "text"); assert(block?.type === "text"); const payload = JSON.parse(block.text);
-		assert.equal(payload.context.sources.length, 1); assert.equal(payload.context.sources[0].content, "新的独立事实"); assert.notEqual(payload.jobId, original.job.id);
+		assert.equal(payload.task.allowedSourceIds.length, 1);
+		const freshRead = await fresh.tools.find(t => t.name === "knowledge_task_read")!.execute("read", { path: `sources/${payload.task.allowedSourceIds[0]}.md` }, undefined, undefined, {} as never);
+		assert.equal(JSON.parse((freshRead.content[0] as { text: string }).text).content, "新的独立事实");
+		assert.notEqual(payload.jobId, original.job.id);
 	} finally { for (const w of surfaces) await w.workerExecution!.finish("cancelled"); await rm(f.root, { recursive: true, force: true }); }
 });
 
@@ -874,9 +905,10 @@ test("无既有Job时引用原聊天素材重新整理，继续消息不进入�
 		const context = await run("knowledge_context", {});
 		assert.equal(context.curationTasks.length, 0); assert.equal(context.sourceMessages[0].id, "original-user");
 		const prepared = await run("knowledge_prepare_candidate", { bindingId: f.binding.id, task: "继续原饭局请求", sourceMessageIds: ["original-user"] });
-		assert.equal(prepared.context.sources[0].id, source.id); assert.equal(prepared.context.sources[0].createdAt, source.createdAt);
-		assert.match(prepared.context.sources[0].content, /原请求.*刘大强.*周泽宇/);
-		const result = await run("knowledge_submit_candidate", { bindingId: f.binding.id, pages: [{ path: "dinner.md", reason: "记录原饭局", content: `---\nsources: [${source.id}]\n---\n# 饭局\n2026-10-03 20:00北京，刘大强、周泽宇与用户。\n` }] });
-		assert.equal(result.status, "pending_review"); assert.equal((await f.jobs.list()).length, 1); assert.deepEqual(await readdir(f.vault), []);
+		assert.deepEqual(prepared.task.allowedSourceIds, [source.id]);
+		assert.match((await run("knowledge_task_read", { path: `sources/${source.id}.md` })).content, /原请求.*刘大强.*周泽宇/);
+		await run("knowledge_task_write", { path: "library/dinner.md", content: `---\nsources: [${source.id}]\n---\n# 饭局\n2026-10-03 20:00北京，刘大强、周泽宇与用户。\n` });
+		const result = await run("knowledge_submit_candidate", { bindingId: f.binding.id, summary: "记录原饭局" });
+		assert.equal(result.results[0].status, "pending_review"); assert.equal((await f.jobs.list()).length, 1); assert.deepEqual(await readdir(f.vault), []);
 	} finally { await worker?.workerExecution?.finish("cancelled"); await rm(f.root, { recursive: true, force: true }); }
 });

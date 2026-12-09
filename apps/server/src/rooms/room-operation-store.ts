@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, unlink } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
+import { KeyedSerialQueue, SAFE_OPERATION_KEY, readJsonOrDefault, writeAtomicJson } from "../store/atomic-json.js";
 
 /**
  * RoomSession 操作账本（方案 §18.4）。
@@ -40,31 +40,14 @@ interface OperationsFile {
 	messages: Record<string, RoomMessageOperation>;
 }
 
-export class RoomOperationConflictError extends Error {
-	constructor(readonly roomSessionId: string, message: string) {
-		super(message);
-		this.name = "RoomOperationConflictError";
-	}
-}
-
-export class RoomOperationRecoveryRequiredError extends Error {
-	constructor(readonly roomSessionId: string, reason: string) {
-		super(`room operations require recovery: ${roomSessionId}: ${reason}`);
-		this.name = "RoomOperationRecoveryRequiredError";
-	}
-}
-
-export class RoomOperationPersistenceUncertainError extends Error {
-	constructor(readonly roomSessionId: string, message: string, cause?: unknown) {
-		super(message, { cause });
-		this.name = "RoomOperationPersistenceUncertainError";
-	}
-}
+export class RoomOperationConflictError extends Error { constructor(readonly roomSessionId: string, message: string) { super(message); this.name = "RoomOperationConflictError"; } }
+export class RoomOperationRecoveryRequiredError extends Error { constructor(readonly roomSessionId: string, reason: string) { super(`room operations require recovery: ${roomSessionId}: ${reason}`); this.name = "RoomOperationRecoveryRequiredError"; } }
+export class RoomOperationPersistenceUncertainError extends Error { constructor(readonly roomSessionId: string, message: string, cause?: unknown) { super(message, { cause }); this.name = "RoomOperationPersistenceUncertainError"; } }
 
 const CREATION_PHASES: RoomCreationPhase[] = ["reserved", "event_file_created", "manager_created", "manager_bound", "attached"];
 const MESSAGE_PHASES: RoomMessagePhase[] = ["reserved", "user_event_appended", "participant_bound", "participant_input_durable", "accepted"];
-const SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
-const SAFE_ROOM_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
+const SAFE_KEY = SAFE_OPERATION_KEY;
+const SAFE_ROOM_SESSION_ID = SAFE_OPERATION_KEY;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -118,7 +101,7 @@ function emptyFile(): OperationsFile {
 }
 
 export class RoomOperationStore {
-	private readonly queues = new Map<string, Promise<unknown>>();
+	private readonly queues = new KeyedSerialQueue();
 	private readonly uncertain = new Set<string>();
 
 	constructor(private readonly root: string) {}
@@ -128,55 +111,24 @@ export class RoomOperationStore {
 		return path.join(this.root, roomSessionId, "operations.json");
 	}
 
-	private async runExclusive<T>(roomSessionId: string, action: () => Promise<T>): Promise<T> {
-		const previous = this.queues.get(roomSessionId) ?? Promise.resolve();
-		const run = previous.then(action, action);
-		const tail = run.then(() => undefined, () => undefined);
-		this.queues.set(roomSessionId, tail);
-		try { return await run; }
-		finally { if (this.queues.get(roomSessionId) === tail) this.queues.delete(roomSessionId); }
+	private runExclusive<T>(roomSessionId: string, action: () => Promise<T>): Promise<T> {
+		return this.queues.run(roomSessionId, action);
 	}
 
-	private async syncDirectory(directory: string): Promise<void> {
-		const handle = await open(directory, "r");
-		try { await handle.sync(); }
-		finally { await handle.close(); }
+	private readUnlocked(roomSessionId: string): Promise<OperationsFile> {
+		return readJsonOrDefault(
+			this.file(roomSessionId),
+			emptyFile,
+			(parsed) => validateFile(roomSessionId, parsed),
+			() => { throw new RoomOperationRecoveryRequiredError(roomSessionId, "operations.json is not valid JSON"); },
+		);
 	}
 
-	private async readUnlocked(roomSessionId: string): Promise<OperationsFile> {
-		let text: string;
-		try { text = await readFile(this.file(roomSessionId), "utf8"); }
-		catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyFile();
-			throw error;
-		}
-		if (!text) return emptyFile();
-		let parsed: unknown;
-		try { parsed = JSON.parse(text); }
-		catch { throw new RoomOperationRecoveryRequiredError(roomSessionId, "operations.json is not valid JSON"); }
-		return validateFile(roomSessionId, parsed);
-	}
-
-	private async save(roomSessionId: string, data: OperationsFile): Promise<void> {
-		await mkdir(path.dirname(this.file(roomSessionId)), { recursive: true, mode: 0o700 });
-		const temp = `${this.file(roomSessionId)}.${randomUUID()}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		let renamed = false;
-		try {
-			handle = await open(temp, "wx", 0o600);
-			await handle.writeFile(`${JSON.stringify(data)}\n`);
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(temp, this.file(roomSessionId));
-			renamed = true;
-			await this.syncDirectory(path.dirname(this.file(roomSessionId)));
-		} catch (error) {
-			if (renamed) this.uncertain.add(roomSessionId);
-			await handle?.close().catch(() => undefined);
-			await unlink(temp).catch(() => undefined);
-			throw error;
-		}
+	private save(roomSessionId: string, data: OperationsFile): Promise<void> {
+		return writeAtomicJson(this.file(roomSessionId), data, {
+			dirMode: 0o700,
+			onUncertain: () => { this.uncertain.add(roomSessionId); },
+		});
 	}
 
 	private assertWritable(roomSessionId: string): void {
@@ -193,10 +145,6 @@ export class RoomOperationStore {
 
 	async getMessage(roomSessionId: string, key: string): Promise<RoomMessageOperation | undefined> {
 		return this.runExclusive(roomSessionId, async () => (await this.readUnlocked(roomSessionId)).messages[key]);
-	}
-
-	async listMessages(roomSessionId: string): Promise<RoomMessageOperation[]> {
-		return this.runExclusive(roomSessionId, async () => Object.values((await this.readUnlocked(roomSessionId)).messages));
 	}
 
 	async reserveCreation(roomSessionId: string, input: { key: string; requestHash: string; managerAgentSessionId: string }): Promise<{ operation: RoomCreationOperation; created: boolean }> {

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { WorkspaceExecutionCoordinator } from "./workspace-execution.js";
-import { workspaceHandoffNote } from "./workspace-result-context.js";
+import { workspaceHandoffNote } from "./runtime.js";
 
 test("handoff observation uses execution root for subdirectory workspaces and does not claim deleted files exist", async () => {
 	const temp = () => mkdtempSync(path.join(tmpdir(), "pt-handoff-note-"));

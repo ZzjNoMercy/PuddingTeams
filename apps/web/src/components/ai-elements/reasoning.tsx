@@ -1,8 +1,5 @@
 "use client";
 
-/* eslint-disable react-hooks/set-state-in-effect -- vendored from deer-flow; timer/streaming state transitions */
-
-import { useControllableState } from "@radix-ui/react-use-controllable-state";
 import {
   Collapsible,
   CollapsibleContent,
@@ -11,7 +8,7 @@ import {
 import { cn } from "@/lib/utils";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { createContext, memo, useContext, useEffect, useState } from "react";
+import { createContext, memo, useCallback, useContext, useState } from "react";
 import { ThinkIcon } from "@/components/icons/think-icon";
 import { reasoningPlugins } from "@/core/streamdown/plugins";
 import { Shimmer } from "./shimmer";
@@ -20,14 +17,11 @@ import { ClipboardSafeStreamdown } from "./streamdown";
 type ReasoningContextValue = {
   isStreaming: boolean;
   isOpen: boolean;
-  setIsOpen: (open: boolean) => void;
-  duration: number | undefined;
-  startTime: number | null;
 };
 
 const ReasoningContext = createContext<ReasoningContextValue | null>(null);
 
-export const useReasoning = () => {
+const useReasoning = () => {
   const context = useContext(ReasoningContext);
   if (!context) {
     throw new Error("Reasoning components must be used within Reasoning");
@@ -35,17 +29,13 @@ export const useReasoning = () => {
   return context;
 };
 
-export type ReasoningProps = ComponentProps<typeof Collapsible> & {
+type ReasoningProps = ComponentProps<typeof Collapsible> & {
   isStreaming?: boolean;
   open?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
-  duration?: number;
   startTimeProp?: number | null;
-  onTurnDurationChange?: (duration: number | undefined) => void;
 };
-
-const MS_IN_S = 1000;
 
 export const Reasoning = memo(
   ({
@@ -54,50 +44,23 @@ export const Reasoning = memo(
     open,
     defaultOpen = false,
     onOpenChange,
-    duration: durationProp,
-    startTimeProp,
-    onTurnDurationChange,
+    startTimeProp: _startTimeProp,
     children,
     ...props
   }: ReasoningProps) => {
-    const [isOpen, setIsOpen] = useControllableState({
-      prop: open,
-      defaultProp: defaultOpen,
-      onChange: onOpenChange,
-    });
-    const [duration, setDuration] = useControllableState<number | undefined>({
-      prop: durationProp,
-      defaultProp: undefined,
-      onChange: onTurnDurationChange,
-    });
-
-    const [startTime, setStartTime] = useState<number | null>(
-      () => startTimeProp ?? (isStreaming ? Date.now() : null),
+    void _startTimeProp;
+    const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+    const isOpen = open ?? uncontrolledOpen;
+    const handleOpenChange = useCallback(
+      (nextOpen: boolean) => {
+        if (open === undefined) setUncontrolledOpen(nextOpen);
+        onOpenChange?.(nextOpen);
+      },
+      [open, onOpenChange],
     );
 
-    // Track duration when streaming starts and ends
-    useEffect(() => {
-      if (isStreaming) {
-        // Force sync the start time with the Turn start time if provided
-        if (startTimeProp != null && startTime !== startTimeProp) {
-          setStartTime(startTimeProp);
-        } else if (startTimeProp == null && startTime === null) {
-          setStartTime(Date.now());
-        }
-      } else if (startTime !== null) {
-        setDuration(Math.floor((Date.now() - startTime) / MS_IN_S));
-        setStartTime(null);
-      }
-    }, [isStreaming, startTimeProp, startTime, setDuration]);
-
-    const handleOpenChange = (newOpen: boolean) => {
-      setIsOpen(newOpen);
-    };
-
     return (
-      <ReasoningContext.Provider
-        value={{ isStreaming, isOpen, setIsOpen, duration, startTime }}
-      >
+      <ReasoningContext.Provider value={{ isStreaming, isOpen }}>
         <Collapsible
           className={cn("not-prose mb-4", className)}
           onOpenChange={handleOpenChange}
@@ -111,14 +74,8 @@ export const Reasoning = memo(
   },
 );
 
-export type ReasoningTriggerProps = ComponentProps<
-  typeof CollapsibleTrigger
-> & {
-  getThinkingMessage?: (
-    isStreaming: boolean,
-    duration?: number,
-    startTime?: number | null,
-  ) => ReactNode;
+type ReasoningTriggerProps = ComponentProps<typeof CollapsibleTrigger> & {
+  getThinkingMessage?: (isStreaming: boolean) => ReactNode;
   hasContent?: boolean;
 };
 
@@ -139,7 +96,7 @@ export const ReasoningTrigger = memo(
     hasContent = true,
     ...props
   }: ReasoningTriggerProps) => {
-    const { isStreaming, isOpen, duration, startTime } = useReasoning();
+    const { isStreaming, isOpen } = useReasoning();
 
     return (
       <CollapsibleTrigger
@@ -153,7 +110,7 @@ export const ReasoningTrigger = memo(
         {children ?? (
           <>
             <ThinkIcon className="size-4 shrink-0" />
-            {getThinkingMessage(isStreaming, duration, startTime)}
+            {getThinkingMessage(isStreaming)}
             {hasContent && (
               isOpen ? (
                 <ChevronDownIcon className="size-4" />
@@ -168,9 +125,7 @@ export const ReasoningTrigger = memo(
   },
 );
 
-export type ReasoningContentProps = ComponentProps<
-  typeof CollapsibleContent
-> & {
+type ReasoningContentProps = ComponentProps<typeof CollapsibleContent> & {
   children: string;
 };
 

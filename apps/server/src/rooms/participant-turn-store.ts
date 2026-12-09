@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, unlink } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
+import { KeyedSerialQueue, SAFE_OPERATION_KEY, readJsonOrDefault, writeAtomicJson } from "../store/atomic-json.js";
+import type { RoomEventToolSummary } from "./room-event-store.js";
 
 /**
  * ParticipantTurn / ParticipantInput 存储（方案 §18.2）。
@@ -68,38 +69,25 @@ export interface ParticipantTurn {
 	status: ParticipantTurnStatus;
 	finalContent?: string;
 	terminalReason?: string;
+	/** Pi 原生会话本轮 entry 边界，用于过程抽屉精确切片只读展示。 */
+	fromEntryId?: string;
+	toEntryId?: string;
+	/** 本轮执行耗时（毫秒）与工具聚合统计，仅用于落定展示。 */
+	durationMs?: number;
+	toolSummary?: RoomEventToolSummary;
 	publicProjectionState: "pending" | "projected" | "not_applicable";
 	createdAt: string;
 	updatedAt: string;
 }
 
-export class RoomTurnStoreRecoveryRequiredError extends Error {
-	constructor(readonly roomSessionId: string, reason: string) {
-		super(`room turn store requires recovery: ${roomSessionId}: ${reason}`);
-		this.name = "RoomTurnStoreRecoveryRequiredError";
-	}
-}
+export const ACTIVE_TURN_STATUSES: ReadonlySet<ParticipantTurnStatus> = new Set([
+	"admitted", "running", "waiting_input", "reconciling", "unknown",
+]);
 
-export class RoomTurnNotFoundError extends Error {
-	constructor(readonly roomSessionId: string, readonly turnId: string) {
-		super(`participant turn not found: ${turnId}`);
-		this.name = "RoomTurnNotFoundError";
-	}
-}
-
-export class RoomTurnConflictError extends Error {
-	constructor(readonly roomSessionId: string, message: string) {
-		super(message);
-		this.name = "RoomTurnConflictError";
-	}
-}
-
-export class RoomTurnPersistenceUncertainError extends Error {
-	constructor(readonly roomSessionId: string, message: string, cause?: unknown) {
-		super(message, { cause });
-		this.name = "RoomTurnPersistenceUncertainError";
-	}
-}
+export class RoomTurnStoreRecoveryRequiredError extends Error { constructor(readonly roomSessionId: string, reason: string) { super(`room turn store requires recovery: ${roomSessionId}: ${reason}`); this.name = "RoomTurnStoreRecoveryRequiredError"; } }
+export class RoomTurnNotFoundError extends Error { constructor(readonly roomSessionId: string, readonly turnId: string) { super(`participant turn not found: ${turnId}`); this.name = "RoomTurnNotFoundError"; } }
+export class RoomTurnConflictError extends Error { constructor(readonly roomSessionId: string, message: string) { super(message); this.name = "RoomTurnConflictError"; } }
+export class RoomTurnPersistenceUncertainError extends Error { constructor(readonly roomSessionId: string, message: string, cause?: unknown) { super(message, { cause }); this.name = "RoomTurnPersistenceUncertainError"; } }
 
 const STATUSES: ReadonlySet<string> = new Set([
 	"admitted", "running", "waiting_input", "reconciling", "unknown",
@@ -108,8 +96,7 @@ const STATUSES: ReadonlySet<string> = new Set([
 const TERMINAL_STATUSES: ReadonlySet<ParticipantTurnStatus> = new Set(["completed", "failed", "cancelled", "interrupted_unknown"]);
 const PROJECTION_STATES: ReadonlySet<string> = new Set(["pending", "projected", "not_applicable"]);
 const DELIVERIES: ReadonlySet<string> = new Set(["normal", "followUp"]);
-const SAFE_ROOM_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
-const HASH = /^[a-f0-9]{64}$/;
+const SAFE_ROOM_SESSION_ID = SAFE_OPERATION_KEY;
 
 type TurnMap = Record<string, ParticipantTurn>;
 
@@ -159,6 +146,10 @@ function validateTurn(roomSessionId: string, turnId: string, raw: unknown): Part
 	if (typeof raw.status !== "string" || !STATUSES.has(raw.status)) fail("status");
 	if (raw.finalContent !== undefined && typeof raw.finalContent !== "string") fail("finalContent");
 	if (raw.terminalReason !== undefined && typeof raw.terminalReason !== "string") fail("terminalReason");
+	if (raw.fromEntryId !== undefined && (typeof raw.fromEntryId !== "string" || !raw.fromEntryId)) fail("fromEntryId");
+	if (raw.toEntryId !== undefined && (typeof raw.toEntryId !== "string" || !raw.toEntryId)) fail("toEntryId");
+	if (raw.durationMs !== undefined && (!Number.isSafeInteger(raw.durationMs) || (raw.durationMs as number) < 0)) fail("durationMs");
+	if (raw.toolSummary !== undefined && (!isRecord(raw.toolSummary) || !Number.isSafeInteger(raw.toolSummary.totalCalls) || (raw.toolSummary.totalCalls as number) < 0 || !isRecord(raw.toolSummary.byCategory))) fail("toolSummary");
 	if (typeof raw.publicProjectionState !== "string" || !PROJECTION_STATES.has(raw.publicProjectionState)) fail("publicProjectionState");
 	if (typeof raw.createdAt !== "string" || !Number.isFinite(Date.parse(raw.createdAt))) fail("createdAt");
 	if (typeof raw.updatedAt !== "string" || !Number.isFinite(Date.parse(raw.updatedAt))) fail("updatedAt");
@@ -181,6 +172,10 @@ function validateTurn(roomSessionId: string, turnId: string, raw: unknown): Part
 		status: raw.status as ParticipantTurnStatus,
 		...(raw.finalContent !== undefined ? { finalContent: raw.finalContent as string } : {}),
 		...(raw.terminalReason !== undefined ? { terminalReason: raw.terminalReason as string } : {}),
+		...(raw.fromEntryId ? { fromEntryId: raw.fromEntryId as string } : {}),
+		...(raw.toEntryId ? { toEntryId: raw.toEntryId as string } : {}),
+		...(raw.durationMs !== undefined ? { durationMs: raw.durationMs as number } : {}),
+		...(raw.toolSummary ? { toolSummary: raw.toolSummary as RoomEventToolSummary } : {}),
 		publicProjectionState: raw.publicProjectionState as ParticipantTurn["publicProjectionState"],
 		createdAt: raw.createdAt as string,
 		updatedAt: raw.updatedAt as string,
@@ -210,7 +205,7 @@ const ALLOWED_TRANSITIONS: Record<ParticipantTurnStatus, ReadonlySet<Participant
 };
 
 export class ParticipantTurnStore {
-	private readonly queues = new Map<string, Promise<unknown>>();
+	private readonly queues = new KeyedSerialQueue();
 	private readonly uncertain = new Set<string>();
 
 	constructor(private readonly root: string) {}
@@ -220,58 +215,24 @@ export class ParticipantTurnStore {
 		return path.join(this.root, roomSessionId, "turns.json");
 	}
 
-	private async runExclusive<T>(roomSessionId: string, action: () => Promise<T>): Promise<T> {
-		const previous = this.queues.get(roomSessionId) ?? Promise.resolve();
-		const run = previous.then(action, action);
-		const tail = run.then(() => undefined, () => undefined);
-		this.queues.set(roomSessionId, tail);
-		try {
-			return await run;
-		} finally {
-			if (this.queues.get(roomSessionId) === tail) this.queues.delete(roomSessionId);
-		}
+	private runExclusive<T>(roomSessionId: string, action: () => Promise<T>): Promise<T> {
+		return this.queues.run(roomSessionId, action);
 	}
 
-	private async syncDirectory(directory: string): Promise<void> {
-		const handle = await open(directory, "r");
-		try { await handle.sync(); }
-		finally { await handle.close(); }
+	private readUnlocked(roomSessionId: string): Promise<TurnMap> {
+		return readJsonOrDefault(
+			this.file(roomSessionId),
+			() => ({}),
+			(parsed) => validateMap(roomSessionId, parsed),
+			() => { throw new RoomTurnStoreRecoveryRequiredError(roomSessionId, "turns.json is not valid JSON"); },
+		);
 	}
 
-	private async readUnlocked(roomSessionId: string): Promise<TurnMap> {
-		let text: string;
-		try { text = await readFile(this.file(roomSessionId), "utf8"); }
-		catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-			throw error;
-		}
-		if (!text) return {};
-		let parsed: unknown;
-		try { parsed = JSON.parse(text); }
-		catch { throw new RoomTurnStoreRecoveryRequiredError(roomSessionId, "turns.json is not valid JSON"); }
-		return validateMap(roomSessionId, parsed);
-	}
-
-	private async save(roomSessionId: string, turns: TurnMap): Promise<void> {
-		await mkdir(path.dirname(this.file(roomSessionId)), { recursive: true, mode: 0o700 });
-		const temp = `${this.file(roomSessionId)}.${randomUUID()}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		let renamed = false;
-		try {
-			handle = await open(temp, "wx", 0o600);
-			await handle.writeFile(`${JSON.stringify(turns)}\n`);
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(temp, this.file(roomSessionId));
-			renamed = true;
-			await this.syncDirectory(path.dirname(this.file(roomSessionId)));
-		} catch (error) {
-			if (renamed) this.uncertain.add(roomSessionId);
-			await handle?.close().catch(() => undefined);
-			await unlink(temp).catch(() => undefined);
-			throw error;
-		}
+	private save(roomSessionId: string, turns: TurnMap): Promise<void> {
+		return writeAtomicJson(this.file(roomSessionId), turns, {
+			dirMode: 0o700,
+			onUncertain: () => { this.uncertain.add(roomSessionId); },
+		});
 	}
 
 	private assertWritable(roomSessionId: string): void {
@@ -307,6 +268,11 @@ export class ParticipantTurnStore {
 				return { turn: existing, created: false };
 			}
 			if (turns[turn.id]) throw new RoomTurnConflictError(roomSessionId, `turn ${turn.id} 已存在`);
+			const activeForSession = Object.values(turns).find((item) =>
+				item.agentSessionId === turn.agentSessionId && ACTIVE_TURN_STATUSES.has(item.status));
+			if (activeForSession) {
+				throw new RoomTurnConflictError(roomSessionId, `agentSession ${turn.agentSessionId} 已有活动回合：${activeForSession.id}`);
+			}
 			const now = new Date().toISOString();
 			const created = validateTurn(roomSessionId, turn.id, {
 				...turn,
@@ -432,6 +398,10 @@ export class ParticipantTurnStore {
 		delegationIds?: string[];
 		finalContent?: string;
 		terminalReason?: string;
+		fromEntryId?: string;
+		toEntryId?: string;
+		durationMs?: number;
+		toolSummary?: RoomEventToolSummary;
 		publicProjectionState?: ParticipantTurn["publicProjectionState"];
 	}): Promise<ParticipantTurn> {
 		return this.runExclusive(roomSessionId, async () => {
@@ -452,6 +422,10 @@ export class ParticipantTurnStore {
 			}
 			if (patch.finalContent !== undefined) turn.finalContent = patch.finalContent;
 			if (patch.terminalReason !== undefined) turn.terminalReason = patch.terminalReason;
+			if (patch.fromEntryId !== undefined) turn.fromEntryId = patch.fromEntryId;
+			if (patch.toEntryId !== undefined) turn.toEntryId = patch.toEntryId;
+			if (patch.durationMs !== undefined) turn.durationMs = patch.durationMs;
+			if (patch.toolSummary !== undefined) turn.toolSummary = patch.toolSummary;
 			if (patch.publicProjectionState) turn.publicProjectionState = patch.publicProjectionState;
 			turn.updatedAt = new Date().toISOString();
 			turns[turnId] = validateTurn(roomSessionId, turnId, turn);

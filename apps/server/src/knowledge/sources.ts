@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { DomainError } from "../platform/domain-error.js";
+import { runSqliteTx, SqliteStore } from "../platform/sqlite-store.js";
 import { identifyUploads, type UploadInput } from "../store/uploads.js";
 import type { KnowledgeObjectStore } from "./objects.js";
 import { imageDimensions, parseImageExtraction, type ImageExtractionArtifact } from "./image-extraction.js";
@@ -46,11 +47,7 @@ export interface KnowledgeSource {
 	createdAt: string;
 }
 
-export class KnowledgeSourceError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found" | "source_unavailable" | "integrity_error", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeSourceError extends DomainError<"invalid_input" | "not_found" | "source_unavailable" | "integrity_error"> {}
 
 /** Every source version and its displayed evidence metadata are part of the frozen job identity. */
 export function knowledgeSourceManifestHash(sources: readonly KnowledgeSource[]): string {
@@ -81,22 +78,18 @@ const TEXT_LIMIT = 8 * 1024 * 1024;
 
 /** Intake preserves originals but never promotes a material into accepted knowledge. */
 export class KnowledgeSourceStore {
-	private readonly file: string;
+	private readonly sqlite: SqliteStore;
 	private readonly objects: Pick<KnowledgeObjectStore, "put" | "get">;
 
-	constructor(private readonly deps: { stateDir: string; objects: Pick<KnowledgeObjectStore, "put" | "get"> }) {
-		this.file = path.join(deps.stateDir, "sources.sqlite");
+	constructor(deps: { stateDir: string; objects: Pick<KnowledgeObjectStore, "put" | "get"> }) {
+		this.sqlite = new SqliteStore(path.join(deps.stateDir, "sources.sqlite"), {
+			schema: "CREATE TABLE IF NOT EXISTS knowledge_sources (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, record_json TEXT NOT NULL)",
+		});
 		this.objects = deps.objects;
 	}
 
-	private async database<T>(action: (db: DatabaseSync) => T | Promise<T>): Promise<T> {
-		await mkdir(this.deps.stateDir, { recursive: true, mode: 0o700 });
-		const db = new DatabaseSync(this.file);
-		try {
-			db.exec("PRAGMA busy_timeout = 5000");
-			db.exec("CREATE TABLE IF NOT EXISTS knowledge_sources (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, record_json TEXT NOT NULL)");
-			return await action(db);
-		} finally { db.close(); }
+	private database<T>(action: (db: DatabaseSync) => T | Promise<T>): Promise<T> {
+		return this.sqlite.run(action);
 	}
 
 	private checkOwner(ownerId: string): void {
@@ -170,12 +163,10 @@ export class KnowledgeSourceStore {
 		await this.database(async (db) => {
 			await guard?.assertCurrent();
 			guard?.commitGuard();
-			db.exec("BEGIN IMMEDIATE");
-			try {
+			runSqliteTx(db, () => {
 				const insert = db.prepare("INSERT INTO knowledge_sources (id, owner_id, record_json) VALUES (?, ?, ?)");
 				for (const source of sources) insert.run(source.id, source.ownerId, JSON.stringify(source));
-				db.exec("COMMIT");
-			} catch (error) { db.exec("ROLLBACK"); throw error; }
+			});
 		});
 	}
 

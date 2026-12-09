@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
+import { SqliteStore } from "../platform/sqlite-store.js";
 
 /**
  * 入库审计账本（append-only）。
@@ -72,11 +72,7 @@ export interface KnowledgeAuditQuery {
 	offset: number;
 }
 
-export class KnowledgeAuditError extends Error {
-	constructor(readonly code: "invalid_input" | "dedupe_conflict" | "not_found", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeAuditError extends DomainError<"invalid_input" | "dedupe_conflict" | "not_found"> {}
 
 const KINDS: ReadonlySet<string> = new Set(["candidate.submitted", "review.approved", "review.rejected", "review.returned", "publication.settled"]);
 const CHANNELS: ReadonlySet<string> = new Set(["chat", "review_page", "host"]);
@@ -122,14 +118,11 @@ function assertInput(input: KnowledgeAuditInput, at: string): void {
 }
 
 export class KnowledgeAuditStore {
-	constructor(private readonly stateDir: string, private readonly now: () => number = Date.now) {}
+	private readonly sqlite: SqliteStore;
 
-	private async db<T>(action: (db: DatabaseSync) => T): Promise<T> {
-		await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-		const db = new DatabaseSync(path.join(this.stateDir, "audit.sqlite"));
-		try {
-			db.exec("PRAGMA busy_timeout=5000");
-			db.exec(`CREATE TABLE IF NOT EXISTS knowledge_audit_events (
+	constructor(stateDir: string, private readonly now: () => number = Date.now) {
+		this.sqlite = new SqliteStore(path.join(stateDir, "audit.sqlite"), {
+			schema: `CREATE TABLE IF NOT EXISTS knowledge_audit_events (
 				seq INTEGER PRIMARY KEY AUTOINCREMENT,
 				id TEXT NOT NULL UNIQUE,
 				dedupe_key TEXT NOT NULL UNIQUE,
@@ -140,13 +133,10 @@ export class KnowledgeAuditStore {
 				kind TEXT NOT NULL,
 				created_at TEXT NOT NULL,
 				record_json TEXT NOT NULL
-			)`);
-			db.exec("CREATE INDEX IF NOT EXISTS knowledge_audit_owner ON knowledge_audit_events(owner_id, seq DESC)");
-			db.exec("CREATE INDEX IF NOT EXISTS knowledge_audit_batch ON knowledge_audit_events(batch_id, seq DESC)");
-			return action(db);
-		} finally {
-			db.close();
-		}
+			);
+			CREATE INDEX IF NOT EXISTS knowledge_audit_owner ON knowledge_audit_events(owner_id, seq DESC);
+			CREATE INDEX IF NOT EXISTS knowledge_audit_batch ON knowledge_audit_events(batch_id, seq DESC);`,
+		});
 	}
 
 	/** 幂等追加：同 dedupeKey 同负载返回已落盘事件；同键不同负载拒绝，绝不覆盖历史。 */
@@ -162,33 +152,25 @@ export class KnowledgeAuditStore {
 		};
 		const record = JSON.stringify(event);
 		if (Buffer.byteLength(record) > MAX_RECORD_BYTES) throw new KnowledgeAuditError("invalid_input", "审计事件过大");
-		return this.db((db) => {
-			db.exec("BEGIN IMMEDIATE");
-			try {
-				const prior = db.prepare("SELECT seq, record_json FROM knowledge_audit_events WHERE dedupe_key=?").get(event.dedupeKey) as { seq: number; record_json: string } | undefined;
-				if (prior) {
-					const stored = JSON.parse(prior.record_json) as Omit<KnowledgeAuditEvent, "seq">;
-					// 时间与自动 id 不参与幂等比较：同一业务事实的重放可以来自不同请求时点。
-					const stable = (value: Omit<KnowledgeAuditEvent, "seq">) => JSON.stringify({ ...value, id: undefined, at: undefined });
-					if (stable(stored) !== stable(event)) throw new KnowledgeAuditError("dedupe_conflict", "审计幂等键已用于不同事件");
-					db.exec("COMMIT");
-					return { ...stored, seq: prior.seq };
-				}
-				db.prepare("INSERT INTO knowledge_audit_events(id,dedupe_key,owner_id,binding_id,batch_id,job_id,kind,created_at,record_json) VALUES(?,?,?,?,?,?,?,?,?)")
-					.run(event.id, event.dedupeKey, event.ownerId, event.bindingId ?? null, event.batchId ?? null, event.jobId ?? null, event.kind, at, record);
-				db.exec("COMMIT");
-				const row = db.prepare("SELECT seq FROM knowledge_audit_events WHERE id=?").get(event.id) as { seq: number };
-				return { ...event, seq: row.seq };
-			} catch (error) {
-				db.exec("ROLLBACK");
-				throw error;
+		return this.sqlite.tx((db) => {
+			const prior = db.prepare("SELECT seq, record_json FROM knowledge_audit_events WHERE dedupe_key=?").get(event.dedupeKey) as { seq: number; record_json: string } | undefined;
+			if (prior) {
+				const stored = JSON.parse(prior.record_json) as Omit<KnowledgeAuditEvent, "seq">;
+				// 时间与自动 id 不参与幂等比较：同一业务事实的重放可以来自不同请求时点。
+				const stable = (value: Omit<KnowledgeAuditEvent, "seq">) => JSON.stringify({ ...value, id: undefined, at: undefined });
+				if (stable(stored) !== stable(event)) throw new KnowledgeAuditError("dedupe_conflict", "审计幂等键已用于不同事件");
+				return { ...stored, seq: prior.seq };
 			}
+			db.prepare("INSERT INTO knowledge_audit_events(id,dedupe_key,owner_id,binding_id,batch_id,job_id,kind,created_at,record_json) VALUES(?,?,?,?,?,?,?,?,?)")
+				.run(event.id, event.dedupeKey, event.ownerId, event.bindingId ?? null, event.batchId ?? null, event.jobId ?? null, event.kind, at, record);
+			const row = db.prepare("SELECT seq FROM knowledge_audit_events WHERE id=?").get(event.id) as { seq: number };
+			return { ...event, seq: row.seq };
 		});
 	}
 
 	async get(ownerId: string, id: string): Promise<KnowledgeAuditEvent | undefined> {
 		if (!ownerId || !id) throw new KnowledgeAuditError("invalid_input", "查询参数无效");
-		return this.db((db) => {
+		return this.sqlite.run((db) => {
 			const row = db.prepare("SELECT seq, record_json FROM knowledge_audit_events WHERE id=? AND owner_id=?").get(id, ownerId) as { seq: number; record_json: string } | undefined;
 			return row ? { ...JSON.parse(row.record_json) as Omit<KnowledgeAuditEvent, "seq">, seq: row.seq } : undefined;
 		});
@@ -209,7 +191,7 @@ export class KnowledgeAuditStore {
 		}
 		if (query.kind) { clauses.push("kind=?"); values.push(query.kind); }
 		const where = clauses.join(" AND ");
-		return this.db((db) => {
+		return this.sqlite.run((db) => {
 			const total = (db.prepare(`SELECT COUNT(*) AS count FROM knowledge_audit_events WHERE ${where}`).get(...values) as { count: number }).count;
 			const rows = db.prepare(`SELECT seq, record_json FROM knowledge_audit_events WHERE ${where} ORDER BY seq DESC LIMIT ? OFFSET ?`)
 				.all(...values, query.limit, query.offset) as unknown as Array<{ seq: number; record_json: string }>;

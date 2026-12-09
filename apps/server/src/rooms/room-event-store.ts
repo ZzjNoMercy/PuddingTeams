@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import { withRoomFileLock } from "./room-file-lock.js";
+import { KeyedSerialQueue } from "../store/atomic-json.js";
+
+const roomFileLocks = new KeyedSerialQueue();
+function withRoomFileLock<T>(root: string, roomSessionId: string, action: () => Promise<T>): Promise<T> {
+	return roomFileLocks.run(`${path.resolve(root)}\u0000${roomSessionId}`, action);
+}
 
 /**
  * RoomSession 公共事件存储（方案 §18.2/§18.3）。
@@ -34,6 +39,23 @@ export interface RoomArtifactRef {
 	kind?: string;
 }
 
+export interface RoomEventToolSummary {
+	totalCalls: number;
+	byCategory: Record<"command" | "read" | "write" | "search" | "other", number>;
+}
+
+export type RoomEventProcessRef =
+	| { kind: "agent_session"; agentSessionId: string; fromEntryId?: string; toEntryId?: string }
+	| { kind: "delegation_timeline"; delegationId: string };
+
+/** 落定条目的原生呈现与过程下钻元数据；绝不含原始 toolCall 参数或 toolResult 内容，且不进入模型上下文。 */
+export interface RoomEventTurnMeta {
+	participantTurnId: string;
+	durationMs?: number;
+	toolSummary?: RoomEventToolSummary;
+	processRef?: RoomEventProcessRef;
+}
+
 export interface RoomEvent {
 	id: string;
 	roomSessionId: string;
@@ -48,60 +70,38 @@ export interface RoomEvent {
 	knowledgeSourceIds?: string[];
 	sourceParticipantTurnId?: string;
 	replyToEventId?: string;
+	turnMeta?: RoomEventTurnMeta;
 	createdAt: string;
 }
 
 /** 由调用方生成 id/createdAt；seq 与 roomSessionId 由 store 分配/绑定。 */
 export type RoomEventDraft = Omit<RoomEvent, "seq" | "roomSessionId">;
 
-export class RoomSessionNotFoundError extends Error {
-	constructor(readonly roomSessionId: string) {
-		super(`room session not found: ${roomSessionId}`, { cause: undefined });
-		this.name = "RoomSessionNotFoundError";
-	}
-}
-
-export class RoomSessionRecoveryRequiredError extends Error {
-	constructor(readonly roomSessionId: string, readonly reason: string) {
-		super(`room session requires recovery: ${roomSessionId}: ${reason}`);
-		this.name = "RoomSessionRecoveryRequiredError";
-	}
-}
-
-export class RoomEventInvalidRequestError extends Error {
-	constructor(readonly roomSessionId: string, message: string) {
-		super(message);
-		this.name = "RoomEventInvalidRequestError";
-	}
-}
-
-export class RoomEventConflictError extends Error {
-	constructor(readonly roomSessionId: string, message: string) {
-		super(message);
-		this.name = "RoomEventConflictError";
-	}
-}
-
-export class RoomPersistenceUncertainError extends Error {
-	constructor(readonly roomSessionId: string, message: string, cause?: unknown) {
-		super(message, { cause });
-		this.name = "RoomPersistenceUncertainError";
-	}
-}
+export class RoomSessionNotFoundError extends Error { constructor(readonly roomSessionId: string) { super(`room session not found: ${roomSessionId}`, { cause: undefined }); this.name = "RoomSessionNotFoundError"; } }
+export class RoomSessionRecoveryRequiredError extends Error { constructor(readonly roomSessionId: string, readonly reason: string) { super(`room session requires recovery: ${roomSessionId}: ${reason}`); this.name = "RoomSessionRecoveryRequiredError"; } }
+export class RoomEventInvalidRequestError extends Error { constructor(readonly roomSessionId: string, message: string) { super(message); this.name = "RoomEventInvalidRequestError"; } }
+export class RoomEventConflictError extends Error { constructor(readonly roomSessionId: string, message: string) { super(message); this.name = "RoomEventConflictError"; } }
+export class RoomPersistenceUncertainError extends Error { constructor(readonly roomSessionId: string, message: string, cause?: unknown) { super(message, { cause }); this.name = "RoomPersistenceUncertainError"; } }
 
 const EVENT_KINDS: ReadonlySet<string> = new Set(["message", "terminal", "artifact"]);
 const ACTOR_KINDS: ReadonlySet<string> = new Set(["user", "agent", "system"]);
 const EVENT_KEYS: ReadonlySet<string> = new Set([
 	"id", "roomSessionId", "seq", "kind", "actor", "content", "mentions",
-	"attachments", "artifactRefs", "knowledgeSourceIds", "sourceParticipantTurnId", "replyToEventId", "createdAt",
+	"attachments", "artifactRefs", "knowledgeSourceIds", "sourceParticipantTurnId", "replyToEventId", "turnMeta", "createdAt",
 ]);
 const DRAFT_KEYS: ReadonlySet<string> = new Set([
 	"id", "kind", "actor", "content", "mentions", "attachments",
-	"artifactRefs", "knowledgeSourceIds", "sourceParticipantTurnId", "replyToEventId", "createdAt",
+	"artifactRefs", "knowledgeSourceIds", "sourceParticipantTurnId", "replyToEventId", "turnMeta", "createdAt",
 ]);
 const ACTOR_KEYS: ReadonlySet<string> = new Set(["kind", "agentId"]);
 const ATTACHMENT_KEYS: ReadonlySet<string> = new Set(["name", "path", "mediaType", "size", "sha256", "kind"]);
 const ARTIFACT_KEYS: ReadonlySet<string> = new Set(["name", "path", "kind"]);
+const TURN_META_KEYS: ReadonlySet<string> = new Set(["participantTurnId", "durationMs", "toolSummary", "processRef"]);
+const TOOL_SUMMARY_KEYS: ReadonlySet<string> = new Set(["totalCalls", "byCategory"]);
+const TOOL_CATEGORY_KEYS = ["command", "read", "write", "search", "other"] as const;
+const TOOL_CATEGORY_SET: ReadonlySet<string> = new Set(TOOL_CATEGORY_KEYS);
+const PROCESS_REF_AGENT_KEYS: ReadonlySet<string> = new Set(["kind", "agentSessionId", "fromEntryId", "toEntryId"]);
+const PROCESS_REF_DELEGATION_KEYS: ReadonlySet<string> = new Set(["kind", "delegationId"]);
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const SAFE_ROOM_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
 
@@ -142,6 +142,38 @@ function validArtifactRefs(value: unknown): value is RoomArtifactRef[] {
 	});
 }
 
+function validToolSummary(value: unknown): value is RoomEventToolSummary {
+	if (!isRecord(value) || !hasOnlyKeys(value, TOOL_SUMMARY_KEYS)) return false;
+	if (!Number.isSafeInteger(value.totalCalls) || (value.totalCalls as number) < 0) return false;
+	const byCategory = value.byCategory;
+	if (!isRecord(byCategory) || !hasOnlyKeys(byCategory, TOOL_CATEGORY_SET)) return false;
+	return TOOL_CATEGORY_KEYS.every((key) => Number.isSafeInteger(byCategory[key]) && (byCategory[key] as number) >= 0);
+}
+
+function validProcessRef(value: unknown): value is RoomEventProcessRef {
+	if (!isRecord(value)) return false;
+	if (value.kind === "agent_session") {
+		return hasOnlyKeys(value, PROCESS_REF_AGENT_KEYS)
+			&& typeof value.agentSessionId === "string" && value.agentSessionId.length > 0
+			&& (value.fromEntryId === undefined || (typeof value.fromEntryId === "string" && value.fromEntryId.length > 0))
+			&& (value.toEntryId === undefined || (typeof value.toEntryId === "string" && value.toEntryId.length > 0));
+	}
+	if (value.kind === "delegation_timeline") {
+		return hasOnlyKeys(value, PROCESS_REF_DELEGATION_KEYS)
+			&& typeof value.delegationId === "string" && value.delegationId.length > 0;
+	}
+	return false;
+}
+
+function validTurnMeta(value: unknown): value is RoomEventTurnMeta {
+	if (!isRecord(value) || !hasOnlyKeys(value, TURN_META_KEYS)) return false;
+	if (typeof value.participantTurnId !== "string" || !value.participantTurnId) return false;
+	if (value.durationMs !== undefined && (!Number.isSafeInteger(value.durationMs) || (value.durationMs as number) < 0)) return false;
+	if (value.toolSummary !== undefined && !validToolSummary(value.toolSummary)) return false;
+	if (value.processRef !== undefined && !validProcessRef(value.processRef)) return false;
+	return true;
+}
+
 function validActor(value: unknown): value is RoomActor {
 	if (!isRecord(value) || !hasOnlyKeys(value, ACTOR_KEYS) || typeof value.kind !== "string" || !ACTOR_KINDS.has(value.kind)) return false;
 	if (value.kind === "agent") return typeof value.agentId === "string" && value.agentId.length > 0;
@@ -164,6 +196,7 @@ function parseEvent(roomSessionId: string, raw: unknown, expectedSeq: number): R
 	if (raw.knowledgeSourceIds !== undefined && !validMentions(raw.knowledgeSourceIds)) throw new RoomSessionRecoveryRequiredError(roomSessionId, `seq ${expectedSeq} has invalid knowledgeSourceIds`);
 	if (raw.sourceParticipantTurnId !== undefined && (typeof raw.sourceParticipantTurnId !== "string" || !raw.sourceParticipantTurnId)) throw new RoomSessionRecoveryRequiredError(roomSessionId, `seq ${expectedSeq} has invalid sourceParticipantTurnId`);
 	if (raw.replyToEventId !== undefined && (typeof raw.replyToEventId !== "string" || !raw.replyToEventId)) throw new RoomSessionRecoveryRequiredError(roomSessionId, `seq ${expectedSeq} has invalid replyToEventId`);
+	if (raw.turnMeta !== undefined && !validTurnMeta(raw.turnMeta)) throw new RoomSessionRecoveryRequiredError(roomSessionId, `seq ${expectedSeq} has invalid turnMeta`);
 	if (typeof raw.createdAt !== "string" || !Number.isFinite(Date.parse(raw.createdAt))) throw new RoomSessionRecoveryRequiredError(roomSessionId, `seq ${expectedSeq} has invalid createdAt`);
 	return {
 		id: raw.id,
@@ -178,6 +211,7 @@ function parseEvent(roomSessionId: string, raw: unknown, expectedSeq: number): R
 		...(raw.knowledgeSourceIds ? { knowledgeSourceIds: [...raw.knowledgeSourceIds] } : {}),
 		...(raw.sourceParticipantTurnId ? { sourceParticipantTurnId: raw.sourceParticipantTurnId } : {}),
 		...(raw.replyToEventId ? { replyToEventId: raw.replyToEventId } : {}),
+		...(raw.turnMeta ? { turnMeta: raw.turnMeta } : {}),
 		createdAt: raw.createdAt,
 	};
 }
@@ -192,6 +226,7 @@ function validateDraft(roomSessionId: string, draft: RoomEventDraft): void {
 	if (draft.attachments !== undefined && !validAttachments(draft.attachments)) throw new RoomEventInvalidRequestError(roomSessionId, "RoomEvent attachments 无效");
 	if (draft.artifactRefs !== undefined && !validArtifactRefs(draft.artifactRefs)) throw new RoomEventInvalidRequestError(roomSessionId, "RoomEvent artifactRefs 无效");
 	if (draft.knowledgeSourceIds !== undefined && !validMentions(draft.knowledgeSourceIds)) throw new RoomEventInvalidRequestError(roomSessionId, "RoomEvent knowledgeSourceIds 无效");
+	if (draft.turnMeta !== undefined && !validTurnMeta(draft.turnMeta)) throw new RoomEventInvalidRequestError(roomSessionId, "RoomEvent turnMeta 无效");
 	if (!Number.isFinite(Date.parse(draft.createdAt))) throw new RoomEventInvalidRequestError(roomSessionId, "RoomEvent createdAt 无效");
 }
 
@@ -205,7 +240,8 @@ function sameProjection(left: RoomEvent, right: RoomEventDraft, opts: { ignoreId
 		&& JSON.stringify(left.artifactRefs ?? null) === JSON.stringify(right.artifactRefs ?? null)
 		&& JSON.stringify(left.knowledgeSourceIds ?? null) === JSON.stringify(right.knowledgeSourceIds ?? null)
 		&& (left.sourceParticipantTurnId ?? null) === (right.sourceParticipantTurnId ?? null)
-		&& (left.replyToEventId ?? null) === (right.replyToEventId ?? null);
+		&& (left.replyToEventId ?? null) === (right.replyToEventId ?? null)
+		&& JSON.stringify(left.turnMeta ?? null) === JSON.stringify(right.turnMeta ?? null);
 }
 
 export class RoomEventStore {
@@ -418,6 +454,7 @@ export class RoomEventStore {
 			...(draft.knowledgeSourceIds ? { knowledgeSourceIds: [...draft.knowledgeSourceIds] } : {}),
 			...(draft.sourceParticipantTurnId ? { sourceParticipantTurnId: draft.sourceParticipantTurnId } : {}),
 			...(draft.replyToEventId ? { replyToEventId: draft.replyToEventId } : {}),
+			...(draft.turnMeta ? { turnMeta: draft.turnMeta } : {}),
 			createdAt: draft.createdAt,
 		};
 		const file = this.eventsPath(roomSessionId);
@@ -517,7 +554,6 @@ export class RoomEventStore {
 			});
 		}
 		const directory = this.sessionDir(targetRoomSessionId);
-		const file = this.eventsPath(targetRoomSessionId);
 		return this.runExclusive(targetRoomSessionId, async () => {
 			this.assertWritable(targetRoomSessionId);
 			let targetExists = false;

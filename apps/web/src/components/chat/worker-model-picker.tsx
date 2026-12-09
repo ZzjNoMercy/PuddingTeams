@@ -9,6 +9,7 @@ import { getWorkerRuntimeModel, getWorkerRuntimeModelOptions, setWorkerRuntimeMo
 import type { DriverConfigOption } from "@/lib/types";
 import { useModelCatalog } from "@/lib/model-catalog";
 import { ModelConnectionDetails } from "./model-connection-details";
+import { ThinkingLevelItems } from "./model-pickers";
 
 /** Mounted per Session: late responses cannot overwrite another conversation. */
 export function WorkerModelPicker({ sessionId, workerName, disabled, onSavingChange }: {
@@ -102,10 +103,14 @@ export function WorkerModelPicker({ sessionId, workerName, disabled, onSavingCha
 				</Button>
 			</DropdownMenuTrigger>
 			<DropdownMenuContent className="model-picker-menu thinking-picker-menu" align="start" sideOffset={8}>
-				<DropdownMenuItem className="model-picker-item" onSelect={() => void change({ effort: null })}>跟随 Worker 默认{!state.settings.effort ? <CheckIcon className="ml-auto size-4" /> : null}</DropdownMenuItem>
-				{levels.map((level) => <DropdownMenuItem key={level} className="model-picker-item" onSelect={() => void change({ effort: level })}><span className="flex-1">{level}</span>{level === effort ? <CheckIcon className="model-picker-check size-4" /> : null}</DropdownMenuItem>)}
-				<div className="thinking-picker-note">下一条消息生效 · 仅当前会话</div>
-				{graded ? null : <div className="thinking-picker-note">该模型只支持思考开/关，各档在链路上无差别。</div>}
+				<ThinkingLevelItems
+					levels={levels}
+					value={effort ?? undefined}
+					graded={graded}
+					defaultOption={{ label: "跟随 Worker 默认", checked: !state.settings.effort, onSelect: () => void change({ effort: null }) }}
+					footerNote="下一条消息生效 · 仅当前会话"
+					onSelect={(level) => void change({ effort: level })}
+				/>
 			</DropdownMenuContent>
 		</DropdownMenu>
 	</>;

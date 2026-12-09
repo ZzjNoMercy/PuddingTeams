@@ -1,4 +1,5 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { sendDomainError } from "../platform/domain-error.js";
 import { localViewerIdentity } from "./identity.js";
 import { MemoError, type Memo, type MemoDisplay, type MemoDto, type MemoListDto } from "../memo/contracts.js";
 import type { MemoStore } from "../memo/store.js";
@@ -25,18 +26,9 @@ function present(memo: Memo, display: MemoDisplay): MemoDto {
 	};
 }
 
-function statusFor(error: MemoError): number {
-	if (error.code === "invalid_input") return 400;
-	if (error.code === "not_found") return 404;
-	if (error.code === "conflict") return 409;
-	return 422;
-}
-
-function sendMemoError(reply: { code: (status: number) => { send: (payload: unknown) => unknown } }, error: unknown) {
-	if (error instanceof MemoError) {
-		return reply.code(statusFor(error)).send({ error: error.message, code: error.code });
-	}
-	throw error;
+function sendMemoError(reply: FastifyReply, error: unknown) {
+	if (!(error instanceof MemoError)) throw error;
+	return sendDomainError(reply, error, { fallbackStatus: 422 });
 }
 
 /** DTO 不暴露 ownerId/requestHash/内部指针；显示状态只来自只读投影。 */

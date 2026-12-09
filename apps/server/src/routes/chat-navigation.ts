@@ -31,9 +31,14 @@ export function registerChatNavigationRoutes(app: FastifyInstance, deps: { teams
      const flags = Object.hasOwn(state.sessions, roomSessionId) ? state.sessions[roomSessionId] : undefined;
      const activity = activities.get(roomSessionId);
      const workspace = room.workspaceId ? projects.get(room.workspaceId) : undefined;
+     const memberLabels = room.members.map((name) => {
+      const found = agents.find((a) => a.name === name);
+      return found ? agentDisplayName(found) : name;
+     });
+     const resolvedRoomName = room.name?.trim() || (memberLabels.length ? `群聊：${memberLabels.join("、")}` : "群聊");
      items.push({
       roomId: room.id, sessionId: roomSessionId, ownerAgentId: "manager", agentName: "Manager", agentEnabled: true,
-      roomType: "group", roomName: room.name ?? "",
+      roomType: "group", roomName: resolvedRoomName,
       title: roomSession.customName ?? roomSession.generatedName ?? "新对话",
       firstMessage: firstRoomMessage, modifiedAt: activity?.entry?.lastActivityAt ?? managerInfo?.modifiedAt ?? roomSession.createdAt,
       workspaceId: room.workspaceId ?? null, workspaceName: workspace?.name ?? (room.workspaceId ? "已移除项目" : "默认工作目录"),

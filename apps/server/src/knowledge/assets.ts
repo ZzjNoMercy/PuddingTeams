@@ -2,6 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import { link, lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { DomainError } from "../platform/domain-error.js";
 import { assertImageAssetBytes } from "./image-publication.js";
 import type { KnowledgeBinding } from "./contracts.js";
 import { checkedKnowledgeRoot, withinKnowledgeRoot } from "./observation.js";
@@ -9,11 +10,7 @@ import { KnowledgeReadError } from "./reader.js";
 
 export const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 
-export class KnowledgeAssetError extends Error {
-	constructor(readonly code: "invalid_input", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeAssetError extends DomainError<"invalid_input"> {}
 
 export const IMAGE_CONTENT_TYPES: Record<string, string> = {
 	png: "image/png",

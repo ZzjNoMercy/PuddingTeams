@@ -54,52 +54,25 @@ test("settings API never returns keys, encrypts state, keeps version conflicts a
   const restored=new WebResearchSettings(credentials);assert.equal((await restored.view()).providers.tavily.configured,true);
  } finally {await app.close();}
 });
-test("stored snapshot missing later-added config keys still loads with defaults",async()=>{
- const {app,settings,credentials}=await stack();
- try {
-  const initial=(await app.inject({url:"/api/settings/web-research"})).json();
-  const saved=await app.inject({method:"PUT",url:"/api/settings/web-research",payload:{expectedRevision:initial.revision,settings:initial.settings}});
-  assert.equal(saved.statusCode,200,saved.body);
-  const raw=JSON.parse((await credentials.getSecrets("platform"))["STATE"]!);
-  delete raw.config.fetchFallbackEnabled;delete raw.config.providers.deepseek.model;
-  await credentials.setSecrets("platform",{STATE:JSON.stringify(raw)});
-  const view=(await app.inject({url:"/api/settings/web-research"})).json();
-  assert.equal(view.settings.fetchFallbackEnabled,false);assert.equal(view.settings.providers.deepseek.enabled,false);
-  assert.equal((await settings.state()).config.fetchFallbackEnabled,false);
- } finally {await app.close();}
-});
-test("model credential fallback stays ready on enable and invalidates when credential/model/proxy changes",async()=>{
+test("model credential fallback stays ready on enable and invalidates when credential/proxy changes",async()=>{
  let key="model-key-one";const {settings,app}=await stack(success,async()=>key);
  try {
   let view=await settings.view();assert.equal(view.providers.deepseek.credentialSource,"model");
-  view=await settings.test("deepseek");assert.equal(view.providers.deepseek.test?.status,"ready");
+  view=await settings.testAndSave("deepseek",{expectedRevision:view.revision,settings:view.settings});assert.equal(view.providers.deepseek.test?.status,"ready");
   view=await settings.save({expectedRevision:view.revision,settings:{...view.settings,enabled:true,providers:{...view.settings.providers,deepseek:{...view.settings.providers.deepseek,enabled:true}}}});assert.equal(view.providers.deepseek.test?.status,"ready");
   key="model-key-two";assert.equal((await settings.view()).providers.deepseek.test,null);
-  view=await settings.test("deepseek");view=await settings.save({expectedRevision:view.revision,settings:{...view.settings,proxyUrl:"http://127.0.0.1:7890"}});assert.equal(view.providers.deepseek.test,null);
-  view=await settings.test("deepseek");view=await settings.save({expectedRevision:view.revision,settings:{...view.settings,providers:{...view.settings.providers,deepseek:{...view.settings.providers.deepseek,model:"other-model"}}}});assert.equal(view.providers.deepseek.test?.status,"ready");assert.equal(view.settings.providers.deepseek.model,undefined);
+  view=await settings.testAndSave("deepseek",{expectedRevision:view.revision,settings:view.settings});view=await settings.save({expectedRevision:view.revision,settings:{...view.settings,proxyUrl:"http://127.0.0.1:7890"}});assert.equal(view.providers.deepseek.test,null);
  } finally {await app.close();}
 });
 test("independent key overrides model key; clearing it restores fallback and invalidates readiness",async()=>{
  const {settings,app}=await stack(success,async()=>"model-key");try {
   let view=await settings.view();view=await settings.save({expectedRevision:view.revision,settings:view.settings,keys:{deepseek:"independent-key"}});
-  assert.equal((await settings.state()).keys.DEEPSEEK_API_KEY,"independent-key");view=await settings.test("deepseek");assert.equal(view.providers.deepseek.test?.status,"ready");
+  assert.equal((await settings.state()).keys.DEEPSEEK_API_KEY,"independent-key");view=await settings.testAndSave("deepseek",{expectedRevision:view.revision,settings:view.settings});assert.equal(view.providers.deepseek.test?.status,"ready");
   view=await settings.save({expectedRevision:view.revision,settings:view.settings,keys:{deepseek:""}});assert.equal(view.providers.deepseek.credentialSource,"model");assert.equal(view.providers.deepseek.test,null);
  } finally {await app.close();}
 });
-test("in-flight test cannot approve changed configuration",async()=>{
- let release!:()=>void;const hold=new Promise<void>(resolve=>{release=resolve;});let entered!:()=>void;const started=new Promise<void>(resolve=>{entered=resolve;});
- const {settings,app}=await stack(async()=>{entered();await hold;return success();},async()=>"key");try {
-  const testing=settings.test("deepseek");await started;const view=await settings.view();await settings.save({expectedRevision:view.revision,settings:{...view.settings,proxyUrl:"http://127.0.0.1:1234"}});release();await assert.rejects(testing,WebSettingsConflict);assert.equal((await settings.view()).providers.deepseek.test,null);
- } finally {release();await app.close();}
-});
-test("empty search result is a failed test and cannot become ready",async()=>{
- const {app,settings}=await stack(async()=>({status:200,body:Buffer.from(JSON.stringify({results:[]}))}),async()=>"key");try {
-  const tested=await app.inject({method:"POST",url:"/api/settings/web-research/deepseek/test"});assert.equal(tested.statusCode,200);assert.equal(tested.json().providers.deepseek.test.status,"error");assert.match(tested.json().providers.deepseek.test.message,/可引用来源/);assert.equal((await settings.state()).tests.deepseek?.status,"error");
- }finally{await app.close();}
-});
-test("invalid config and unknown providers are rejected",async()=>{
+test("invalid config is rejected",async()=>{
  const {app,settings}=await stack();try {const view=await settings.view();for(const patch of [{defaultScope:"invalid"},{globalOrder:["tavily","tavily","grok"]},{proxyUrl:"http://user:pw@localhost"},{maxProviderAttempts:10},{apiKey:"secret"},{fetchFallbackEnabled:"yes"}]){const res=await app.inject({method:"PUT",url:"/api/settings/web-research",payload:{expectedRevision:0,settings:{...view.settings,...patch}}});assert.equal(res.statusCode,400);}
-  const bad=await app.inject({method:"POST",url:"/api/settings/web-research/unknown/test"});assert.equal(bad.statusCode,400);
  }finally{await app.close();}
 });
 type RegisteredTool = {name:string;execute(id:string,params:unknown):Promise<unknown>};
@@ -160,7 +133,7 @@ test("single Worker authorization API shares global state without replacing prov
  try {
   let view = await settings.view();
   view = await settings.save({ expectedRevision: view.revision, settings: view.settings, keys: {tavily:"independent-key"}, grants: {"worker-b":{search:true,fetch:false}} });
-  view = await settings.test("deepseek");
+  view = await settings.testAndSave("deepseek", { expectedRevision: view.revision, settings: view.settings });
   const before = await settings.state();
   const updated = await app.inject({method:"PUT",url:"/api/settings/web-research/workers/worker-a",payload:{expectedRevision:view.revision,grant:{search:false,fetch:true}}});
   assert.equal(updated.statusCode,200,updated.body);
@@ -206,8 +179,7 @@ test("test-and-save tests the draft key/model before atomically saving encrypted
    assert.deepEqual(await credentials.getSecrets("platform"),before);
    assert.equal(changed(),1);
   };
-  const config={...view.settings,providers:{...view.settings.providers,deepseek:{...view.settings.providers.deepseek,model:"draft-model"}}};
-  const result=await app.inject({method:"POST",url:"/api/settings/web-research/deepseek/test-and-save",payload:{expectedRevision:view.revision,settings:config,keys:{deepseek:" draft-private-key "},grants:view.grants}});
+  const result=await app.inject({method:"POST",url:"/api/settings/web-research/deepseek/test-and-save",payload:{expectedRevision:view.revision,settings:view.settings,keys:{deepseek:" draft-private-key "},grants:view.grants}});
   assert.equal(result.statusCode,200,result.body);assert.equal(calls,1);assert.equal(result.json().revision,view.revision+1);
   assert.equal(result.json().providers.deepseek.test.status,"ready");assert.equal(result.json().providers.deepseek.credentialSource,"network");
   assert.equal(result.json().settings.enabled,false);assert.equal(result.json().settings.providers.deepseek.enabled,false);

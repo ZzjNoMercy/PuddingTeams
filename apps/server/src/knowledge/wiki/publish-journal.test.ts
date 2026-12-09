@@ -58,12 +58,10 @@ test("publish-journal：begin 持久化逐文件粒度，operationId 幂等不�
 		(error: unknown) => error instanceof PublishJournalError && error.code === "conflict");
 });
 
-test("publish-journal：回执逐步落盘、组登记幂等、状态收敛与对账扫描面", async () => {
+test("publish-journal：回执逐步落盘、组登记幂等、状态收敛", async () => {
 	const journal = await journalFixture();
 	const batch = buildBatch("batch-3");
 	const { record } = await journal.begin({ batch, ownerId: "u1", actorId: "u1", reviewId: "r", idempotencyKey: "r" });
-	// queued 也在对账扫描面内（begin 后 setRunning 前的崩溃窗）
-	assert.equal((await journal.listInterrupted()).length, 1);
 	const running = await journal.setRunning(record.id);
 	assert.equal(running.state, "running");
 	await assert.rejects(() => journal.setRunning(record.id), (error: unknown) =>
@@ -79,19 +77,13 @@ test("publish-journal：回执逐步落盘、组登记幂等、状态收敛与�
 	await journal.markGroupCommitted(record.id, ["a.md", "Daily/x.md"]);
 	const again = await journal.markGroupCommitted(record.id, ["Daily/x.md", "a.md"]);
 	assert.equal(again.committedGroups.length, 1);
-	// 收敛 terminal：finishedAt 落盘，退出对账扫描面
+	// 收敛 terminal：finishedAt 落盘
 	const settled = await journal.settle(record.id, "published");
 	assert.ok(settled.finishedAt);
-	assert.equal((await journal.listInterrupted()).length, 0);
 	// wire 投影
 	const view = toPublishOperation(settled);
 	assert.equal(view.state, "published");
 	assert.equal(view.results[0]!.status, "applied");
 	assert.equal(view.results[0]!.afterHash, batch.files[0]!.candidateHash);
 	assert.ok(view.results[0]!.receiptRef!.startsWith(settled.journalRef));
-	// unknown 态留在扫描面（等启动对账）
-	const second = await journal.begin({ batch: buildBatch("batch-4"), ownerId: "u1", actorId: "u1", reviewId: "r2", idempotencyKey: "r2" });
-	await journal.setRunning(second.record.id);
-	await journal.settle(second.record.id, "unknown");
-	assert.deepEqual((await journal.listInterrupted()).map((operation) => operation.id), [second.record.id]);
 });

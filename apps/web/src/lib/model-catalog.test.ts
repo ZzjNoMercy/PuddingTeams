@@ -39,7 +39,7 @@ test("不得在别处再硬编码一份档位列表", () => {
 	const suspects: string[] = [];
 	for (const file of [
 		"apps/web/src/components/agent-config/model-section.tsx",
-		"apps/web/src/components/agents/manager-dialog.tsx",
+		"apps/web/src/components/chat/model-pickers.tsx",
 		"apps/web/src/app/page.tsx",
 		"apps/web/src/components/chat/composer.tsx",
 		"apps/web/src/components/chat/worker-model-picker.tsx",

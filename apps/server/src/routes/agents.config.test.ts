@@ -252,17 +252,6 @@ test("独立 Manager PATCH 与 Pi 资源 PUT 拒绝旧版本整份表单", async
 	assert.equal((await teams.getAgent("manager"))?.description, "新 Manager");
 	const managerMissing = await app.inject({ method: "PATCH", url: "/api/agents/manager/manager", payload: { description: "缺少版本" } });
 	assert.equal(managerMissing.statusCode, 400);
-	for (const name of ["manager", "piworker"]) {
-		const original = await teams.getAgent(name);
-		assert.ok(original);
-		const current = await app.inject({ method: "PUT", url: `/api/agents/${name}/pi-resources`, payload: { expectedRevision: original.extensionRevision, piResources: { enabledSkills: ["new"] } } });
-		assert.equal(current.statusCode, 200, current.body);
-		const stale = await app.inject({ method: "PUT", url: `/api/agents/${name}/pi-resources`, payload: { expectedRevision: original.extensionRevision, piResources: { enabledSkills: ["old"] } } });
-		assert.equal(stale.statusCode, 409, stale.body);
-		assert.deepEqual((await teams.getAgent(name))?.piResources?.enabledSkills, ["new"]);
-	}
-	const missing = await app.inject({ method: "PUT", url: "/api/agents/piworker/pi-resources", payload: { piResources: null } });
-	assert.equal(missing.statusCode, 400);
 });
 
 test("create: 无 name 时从 displayName 派生内部 id", async () => {

@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import path from "node:path";
+import { SHA256_HEX, SerialQueue, syncDirectory, writeAtomicJson } from "../store/atomic-json.js";
 import { assertCustomProviderCatalogWritable, CustomProviderConflictError, CustomProviderDurabilityError, deleteCustomProvider, listCustomProvidersSnapshot, type CustomProviderRecord } from "./custom-providers.js";
 
 export interface ProviderCredentialPort {
@@ -27,7 +27,7 @@ export class ProviderRecoveryRequiredError extends Error {
 
 /** Durable intent before changing platform auth.json and shared pi models.json. */
 export class ProviderDeletionCoordinator {
-	private queue: Promise<void> = Promise.resolve();
+	private readonly queue = new SerialQueue();
 	private uncertain = false;
 	constructor(
 		private readonly file: string,
@@ -35,32 +35,10 @@ export class ProviderDeletionCoordinator {
 		private readonly afterCatalogCommit?: () => Promise<void>,
 	) {}
 
-	private async syncDirectory(): Promise<void> {
-		const dir = await open(path.dirname(this.file), "r");
-		try { await dir.sync(); }
-		finally { await dir.close(); }
-	}
-
-	private async write(record: Journal): Promise<void> {
-		await mkdir(path.dirname(this.file), { recursive: true });
-		const temp = `${this.file}.${randomUUID()}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		let renamed = false;
-		try {
-			handle = await open(temp, "wx", 0o600);
-			await handle.writeFile(`${JSON.stringify(record)}\n`);
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(temp, this.file);
-			renamed = true;
-			await this.syncDirectory();
-		} catch (error) {
-			if (renamed) this.uncertain = true;
-			await handle?.close().catch(() => undefined);
-			await unlink(temp).catch(() => undefined);
-			throw error;
-		}
+	private write(record: Journal): Promise<void> {
+		return writeAtomicJson(this.file, record, {
+			onUncertain: () => { this.uncertain = true; },
+		});
 	}
 
 	private async read(): Promise<Journal | null> {
@@ -74,7 +52,7 @@ export class ProviderDeletionCoordinator {
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new ProviderRecoveryRequiredError("Provider 删除日志结构无效，需人工核对");
 		const record = value as Partial<Journal>;
 		if (record.version !== 1 || typeof record.id !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(record.id) ||
-			typeof record.expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(record.expectedRevision) ||
+			typeof record.expectedRevision !== "string" || !SHA256_HEX.test(record.expectedRevision) ||
 			!record.provider || record.provider.id !== record.id ||
 			(record.phase !== "reserved" && record.phase !== "removing-key")) {
 			throw new ProviderRecoveryRequiredError("Provider 删除日志内容无效，需人工核对");
@@ -85,14 +63,12 @@ export class ProviderDeletionCoordinator {
 	private async clear(): Promise<void> {
 		try { await unlink(this.file); }
 		catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-		try { await this.syncDirectory(); }
+		try { await syncDirectory(path.dirname(this.file)); }
 		catch (error) { this.uncertain = true; throw error; }
 	}
 
-	private async serial<T>(action: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(action, action);
-		this.queue = run.then(() => undefined, () => undefined);
-		return run;
+	private serial<T>(action: () => Promise<T>): Promise<T> {
+		return this.queue.run(action);
 	}
 
 	/** Called before HTTP listen. An unresolved journal blocks startup. */

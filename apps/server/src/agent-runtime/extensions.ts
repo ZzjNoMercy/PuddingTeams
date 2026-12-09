@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import semver from "semver";
-import { agentDisplayName, type AgentConfig } from "../store/teams.js";
+import type { AgentConfig } from "../store/teams.js";
 import type { AgentInvoker, AgentInvokeResult } from "./invoker.js";
 import type { DriverCapabilities } from "./types.js";
 import type { WorkspaceExecutionPolicy } from "./workspace-execution.js";
@@ -348,28 +348,6 @@ export function delegateToolName(_agentId?: string): string {
 /** 专属 Extension 工具：agent_<agentId>__<extensionId>__<toolName>。 */
 export function extensionToolName(agentId: string, extensionId: string, toolName: string): string {
 	return `agent_${toolSafeId(agentId)}__${toolSafeId(extensionId)}__${toolName}`;
-}
-
-/** 反解受管工具名的 agentId 前缀（净化后的形式；与 toolSafeId(agent.name) 比较）。 */
-export function agentPrefixFromToolName(toolName: string): string | undefined {
-	const match = /^agent_([A-Za-z0-9_-]+?)__/.exec(toolName);
-	return match?.[1];
-}
-
-/** 平台生成的基础 agent-delegation Extension 的保留 ID（§10.2：运行时投影）。 */
-export const AGENT_DELEGATION_EXTENSION_ID = "agent-delegation";
-
-/** 每个启用 Agent 自动生成的基础 Extension manifest（运行时投影，非安装包）。 */
-export function delegationManifest(agent: AgentConfig): ExtensionManifest {
-	const display = agentDisplayName(agent);
-	return {
-		id: AGENT_DELEGATION_EXTENSION_ID,
-		kind: "capability",
-		name: `${display} · 基础委托`,
-		version: "1",
-		description: `平台生成的基础委托能力：把任务委托给 worker「${display}」（id: ${agent.name}）并返回结果。`,
-		tools: [{ name: "delegate", activation: "always", description: agent.description }],
-	};
 }
 
 // ---- ScopedAgentInvoker（§3.2，决策 15） ----

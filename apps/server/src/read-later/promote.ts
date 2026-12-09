@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { KeyedLock, promotedSourceId } from "../platform/route-helpers.js";
 import {
   ReadLaterError,
   cleanText,
@@ -22,7 +22,7 @@ export interface PromoteInput {
   includeNotes?: boolean;
 }
 export class ReadLaterPromoter {
-  private locks = new Map<string, Promise<unknown>>();
+  private readonly locks = new KeyedLock();
   constructor(
     private deps: {
       store: ReadLaterStore;
@@ -33,17 +33,8 @@ export class ReadLaterPromoter {
     },
   ) {}
   async promote(ownerId: string, input: PromoteInput) {
-    const op = operationId(input.operationId),
-      key = `${ownerId}:${op}`;
-    const previous = this.locks.get(key);
-    if (previous) await previous.catch(() => {});
-    const promise = this.run(ownerId, { ...input, operationId: op });
-    this.locks.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      if (this.locks.get(key) === promise) this.locks.delete(key);
-    }
+    const op = operationId(input.operationId);
+    return this.locks.run(`${ownerId}:${op}`, () => this.run(ownerId, { ...input, operationId: op }));
   }
   private async run(ownerId: string, input: PromoteInput) {
     if (
@@ -119,7 +110,7 @@ export class ReadLaterPromoter {
         if (input.includeNotes && item.note)
           content += `\n\n---\n\n## 用户笔记（与原文分开）\n\n${item.note}`;
         const source = await this.deps.sources.createWebCapture(ownerId, {
-          id: `read-later:${createHash("sha256").update(`${ownerId}:${input.operationId}:${item.id}`).digest("hex")}`,
+          id: promotedSourceId("read-later", ownerId, input.operationId, item.id),
           title: item.title,
           content,
           warnings: version.warnings,

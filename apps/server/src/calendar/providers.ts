@@ -1,8 +1,7 @@
+import { DomainError } from "../platform/domain-error.js";
 import type { CalendarInput } from "./store.js";
 
-export class CalendarProviderError extends Error {
-	constructor(readonly code: "authorization_required" | "permission_required" | "not_configured" | "unavailable" | "invalid_input" | "not_found", message: string) { super(message); }
-}
+export class CalendarProviderError extends DomainError<"authorization_required" | "permission_required" | "not_configured" | "unavailable" | "invalid_input" | "not_found"> {}
 export interface CalendarProviderDescriptor {
 	id: string;
 	name: string;

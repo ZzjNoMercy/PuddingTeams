@@ -32,7 +32,7 @@ export async function resolvePublic(url, resolve = lookup) {
   if (!addresses.length || addresses.some((item) => !publicAddress(item.address) && !trustedFake(item.address))) throw new Error('目标 DNS 包含非公网地址，已拒绝访问');
   return addresses[0];
 }
-export function proxyURL(raw) {
+function proxyURL(raw) {
   if (!raw) return undefined;
   let url; try { url = new URL(raw); } catch { throw new Error('代理 URL 无效'); }
   if (!['http:','https:'].includes(url.protocol) || url.username || url.password || (url.pathname !== '/' && url.pathname !== '') || url.search || url.hash) throw new Error('代理只支持不带凭据的 HTTP(S) 地址');

@@ -4,7 +4,7 @@ export const TEXT_PREVIEW_LIMIT = 2 * 1024 * 1024;
 
 export const TEXT_PREVIEW_EXTENSIONS = new Set([
 	".md", ".mdx", ".txt", ".log", ".json", ".jsonl", ".csv", ".tsv",
-	".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".js", ".jsx",
+	".yaml", ".yml", ".toml", ".xml", ".html", ".htm", ".svg", ".css", ".js", ".jsx",
 	".ts", ".tsx", ".py", ".sh", ".zsh", ".sql", ".rs", ".go", ".java",
 ]);
 

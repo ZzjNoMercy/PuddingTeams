@@ -1,4 +1,5 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { KeyedLock } from "../platform/route-helpers.js";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import {
@@ -86,22 +87,45 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 	const { credentials, runtime, invoker, extensions, sessions, capabilityStateRoot, mcpServers } = deps;
 	const creationOperations = deps.agentCreationStatePath ? new AgentCreationOperations(deps.agentCreationStatePath) : null;
 	const pendingCreations = new Map<string, Promise<AgentConfig>>();
-	const secretMutationGates = new Map<string, Promise<void>>();
+	const secretMutationGates = new KeyedLock();
 
-	async function withAgentSecretGate<T>(name: string, fn: () => Promise<T>): Promise<T> {
-		const previous = secretMutationGates.get(name) ?? Promise.resolve();
-		let release!: () => void;
-		const current = new Promise<void>((resolve) => { release = resolve; });
-		secretMutationGates.set(name, current);
-		await previous;
-		try {
+	function withAgentSecretGate<T>(name: string, fn: () => Promise<T>): Promise<T> {
+		return secretMutationGates.run(name, async () => {
 			await credentials?.assertReady();
-			return await teams.withAgentCatalogMutation(() => teams.withAgentRunAdmission(name, fn));
+			return teams.withAgentCatalogMutation(() => teams.withAgentRunAdmission(name, fn));
+		});
+	}
+
+	function checkExpectedRevision(
+		reply: FastifyReply,
+		agent: AgentConfig,
+		expectedRevision: unknown,
+		missingMsg: string,
+		conflictMsg: string,
+	): number | null {
+		if (!Number.isSafeInteger(expectedRevision) || (expectedRevision as number) < 0) {
+			reply.code(400).send({ error: missingMsg });
+			return null;
 		}
-		finally {
-			release();
-			if (secretMutationGates.get(name) === current) secretMutationGates.delete(name);
+		if (expectedRevision !== (agent.extensionRevision ?? 0)) {
+			reply.code(409).send({ error: conflictMsg, code: "binding_conflict" });
+			return null;
 		}
+		return expectedRevision as number;
+	}
+
+	async function commitMutationReply(
+		reply: FastifyReply,
+		outcome: { agent: AgentConfig; cleanupPending?: boolean; committedUncertain?: boolean },
+	) {
+		const body = await mutationReply(outcome.agent);
+		return outcome.cleanupPending || outcome.committedUncertain
+			? reply.code(202).send({
+				...body,
+				...(outcome.cleanupPending ? { credentialsCleanup: "pending" } : {}),
+				...(outcome.committedUncertain ? { commitState: "committed_readback" } : {}),
+			})
+			: body;
 	}
 
 	/** 给 API 的 Agent 视图补充宿主/Connector 默认头像事实；不写回 agents.json。 */
@@ -428,15 +452,10 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 			if (req.params.name !== MANAGER_AGENT_NAME) {
 				return reply.code(400).send({ error: "只有 pinned manager 支持该配置区" });
 			}
-			const expectedRevision = req.body?.expectedRevision;
-			if (!Number.isSafeInteger(expectedRevision) || expectedRevision! < 0) {
-				return reply.code(400).send({ error: "Manager 配置需要非负整数 expectedRevision" });
-			}
 			const current = await teams.getAgent(MANAGER_AGENT_NAME);
 			if (!current) return reply.code(404).send({ error: "pinned manager 不存在" });
-			if (expectedRevision !== (current.extensionRevision ?? 0)) {
-				return reply.code(409).send({ error: "Manager 配置已变化，请读取最新配置后重试", code: "binding_conflict" });
-			}
+			const expectedRevision = checkExpectedRevision(reply, current, req.body?.expectedRevision, "Manager 配置需要非负整数 expectedRevision", "Manager 配置已变化，请读取最新配置后重试");
+			if (expectedRevision === null) return;
 			try {
 				const agent = await teams.updateManager({
 					...(req.body?.description !== undefined ? { description: req.body.description } : {}),
@@ -484,36 +503,6 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 		},
 	);
 
-	app.put<{ Params: { name: string }; Body: { piResources?: AgentConfig["piResources"] | null; expectedRevision?: number } }>(
-		"/api/agents/:name/pi-resources",
-		async (req, reply) => withAgentSecretGate(req.params.name, async () => {
-			const agent = await teams.getAgent(req.params.name);
-			if (!agent) return reply.code(404).send({ error: "agent not found" });
-			if (!agent.pinned && agent.connector?.connectorId !== "pi") {
-				return reply.code(400).send({ error: "只有 pi Agent 支持资源配置" });
-			}
-			const expectedRevision = req.body?.expectedRevision;
-			if (!Number.isSafeInteger(expectedRevision) || expectedRevision! < 0) {
-				return reply.code(400).send({ error: "Pi 资源配置需要非负整数 expectedRevision" });
-			}
-			if (expectedRevision !== (agent.extensionRevision ?? 0)) {
-				return reply.code(409).send({ error: "Pi 资源配置已变化，请读取最新配置后重试", code: "binding_conflict" });
-			}
-			try {
-				if (agent.pinned) {
-					return mutationReply(await teams.updateManager({ piResources: req.body?.piResources ?? null }, expectedRevision!));
-				}
-				const updated = await teams.upsertAgent({
-					...agent,
-					piResources: req.body?.piResources ?? undefined,
-				}, { expectedRevision: expectedRevision! });
-				return mutationReply(updated);
-			} catch (err) {
-				return notFoundOr400(reply, err);
-			}
-		}),
-	);
-
 	/** Pi Agent 的 MCP Server 选择；Server 全集由扩展页统一维护。 */
 	app.get<{ Params: { name: string } }>("/api/agents/:name/mcp", async (req, reply) => {
 		const agent = await teams.getAgent(req.params.name);
@@ -533,13 +522,8 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 		if (!Array.isArray(req.body?.serverIds) || req.body.serverIds.some((id) => typeof id !== "string" || !id.trim())) {
 			return reply.code(400).send({ error: "serverIds 必须是字符串数组" });
 		}
-		const expectedRevision = req.body.expectedRevision;
-		if (!Number.isSafeInteger(expectedRevision) || (expectedRevision as number) < 0) {
-			return reply.code(400).send({ error: "MCP 选择需要非负整数 expectedRevision" });
-		}
-		if (expectedRevision !== (agent.extensionRevision ?? 0)) {
-			return reply.code(409).send({ error: "MCP 选择已变化，请读取最新值后重新选择", code: "binding_conflict" });
-		}
+		const expectedRevision = checkExpectedRevision(reply, agent, req.body.expectedRevision, "MCP 选择需要非负整数 expectedRevision", "MCP 选择已变化，请读取最新值后重新选择");
+		if (expectedRevision === null) return;
 		const serverIds = [...new Set(req.body.serverIds.map((id) => (id as string).trim()))];
 		if (mcpServers) {
 			const available = new Set((await mcpServers.list()).map((server) => server.id));
@@ -575,12 +559,8 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 		const agent = await teams.getAgent(req.params.name);
 		if (!agent) return reply.code(404).send({ error: "agent not found" });
 		const body = req.body ?? {};
-		if (!Number.isSafeInteger(body.expectedRevision) || (body.expectedRevision as number) < 0) {
-			return reply.code(400).send({ error: "配置保存需要非负整数 expectedRevision" });
-		}
-		if (body.expectedRevision !== (agent.extensionRevision ?? 0)) {
-			return reply.code(409).send({ error: "Agent 配置已变化，请读取最新配置后再保存", code: "binding_conflict" });
-		}
+		const expectedRevision = checkExpectedRevision(reply, agent, body.expectedRevision, "配置保存需要非负整数 expectedRevision", "Agent 配置已变化，请读取最新配置后再保存");
+		if (expectedRevision === null) return;
 		if (agent.pinned) {
 			if (body.connector !== undefined) {
 				return reply.code(400).send({ error: "pinned manager 不绑定 Connector" });
@@ -592,7 +572,7 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 					...(body.responsibility !== undefined ? { responsibility: body.responsibility } : {}),
 					...(body.manager !== undefined ? { manager: body.manager } : {}),
 					...(body.piResources !== undefined ? { piResources: body.piResources } : {}),
-				}, body.expectedRevision);
+				}, expectedRevision);
 				return mutationReply(updated);
 			} catch (err) {
 				return notFoundOr400(reply, err);
@@ -636,7 +616,7 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 			if (body.connector !== undefined && agent.connector) {
 				next.connector = { ...agent.connector, ...(connectorConfig !== undefined ? { config: connectorConfig } : {}) };
 			}
-			return mutationReply(await teams.upsertAgent(next, { expectedRevision: body.expectedRevision }));
+			return mutationReply(await teams.upsertAgent(next, { expectedRevision }));
 		} catch (err) {
 			return notFoundOr400(reply, err);
 		}
@@ -741,15 +721,6 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 
 	// ---- Connector 绑定（§10.1 基础接入） ----
 
-	app.get<{ Params: { name: string } }>("/api/agents/:name/connector", async (req, reply) => {
-		const agent = await teams.getAgent(req.params.name);
-		if (!agent) return reply.code(404).send({ error: "agent not found" });
-		const binding = agent.connector ?? null;
-		const contribution =
-			binding && extensions ? (extensions.manifestOf(binding.extensionId) ?? null) : null;
-		return { connector: binding, extension: contribution, securityWarnings: connectorSecurityWarnings(agent) };
-	});
-
 	/** Connector-owned dynamic config choices (for example Codex model/list). */
 	app.get<{ Params: { name: string; field: string } }>(
 		"/api/agents/:name/connector/config-options/:field",
@@ -792,13 +763,8 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 		const agent = await teams.getAgent(req.params.name);
 		if (!agent) return reply.code(404).send({ error: "agent not found" });
 		if (agent.pinned) return reply.code(400).send({ error: "pinned manager 不绑定 Connector" });
-		const expectedRevision = req.body?.expectedRevision;
-		if (!Number.isSafeInteger(expectedRevision) || expectedRevision! < 0) {
-			return reply.code(400).send({ error: "Connector 绑定需要非负整数 expectedRevision" });
-		}
-		if (expectedRevision !== (agent.extensionRevision ?? 0)) {
-			return reply.code(409).send({ error: "Connector 绑定已变化，请读取最新配置后重试", code: "binding_conflict" });
-		}
+		const expectedRevision = checkExpectedRevision(reply, agent, req.body?.expectedRevision, "Connector 绑定需要非负整数 expectedRevision", "Connector 绑定已变化，请读取最新配置后重试");
+		if (expectedRevision === null) return;
 		const { extensionId, connectorId, transport, config } = req.body ?? {};
 		if (!extensionId?.trim() || !connectorId?.trim() || !transport?.trim()) {
 			return reply.code(400).send({ error: "body must be { extensionId, connectorId, transport, config?, secrets? }" });
@@ -832,18 +798,15 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 			const otherRefs = otherBindingSecretKeys(agent, { kind: "connector" });
 			const { refs: secretRefs, changes } = planSecrets(req.body?.secrets, sameConnector ? agent.connector?.secretRefs : undefined, currentSecrets, allowedSecretKeys, otherRefs);
 			const finalChanges = revokedBindingSecrets(agent.connector?.secretRefs, secretRefs, otherRefs, currentSecrets, changes);
-			const { agent: updated, cleanupPending, committedUncertain } = await commitBindingSecrets(agent.name, currentSecrets, finalChanges, (id) => teams.setConnectorBinding(agent.name, {
+			const outcome = await commitBindingSecrets(agent.name, currentSecrets, finalChanges, (id) => teams.setConnectorBinding(agent.name, {
 				extensionId: extensionId.trim(),
 				connectorId: connectorId.trim(),
 				transport: transport as AgentConnectorBinding["transport"],
 				config: config ?? {},
 				...(secretRefs ? { secretRefs } : {}),
 				...(typeof req.body?.versionPin === "string" ? { versionPin: req.body.versionPin } : {}),
-			}, { expectedRevision: expectedRevision!, id }));
-			const body = await mutationReply(updated);
-			return cleanupPending || committedUncertain
-				? reply.code(202).send({ ...body, ...(cleanupPending ? { credentialsCleanup: "pending" } : {}), ...(committedUncertain ? { commitState: "committed_readback" } : {}) })
-				: body;
+			}, { expectedRevision, id }));
+			return commitMutationReply(reply, outcome);
 		} catch (err) {
 			return notFoundOr400(reply, err);
 		}
@@ -913,7 +876,7 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 			const allowedSecretKeys = new Set(manifest?.kind === "capability" ? (manifest.capability.secretSchema ?? []).map((item) => item.key) : []);
 			const currentSecrets = credentials ? await credentials.getSecrets(agent.name) : {};
 			const { refs: secretRefs, changes } = planSecrets(req.body?.secrets, undefined, currentSecrets, allowedSecretKeys, otherBindingSecretKeys(agent));
-			const { agent: updated, cleanupPending, committedUncertain } = await commitBindingSecrets(agent.name, currentSecrets, changes, (id) => teams.addCapabilityBinding(agent.name, {
+			const outcome = await commitBindingSecrets(agent.name, currentSecrets, changes, (id) => teams.addCapabilityBinding(agent.name, {
 				extensionId: extensionId.trim(),
 				capabilityId: capabilityId.trim(),
 				enabled: enabled ?? true,
@@ -922,10 +885,7 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 				...(activation ? { activation } : {}),
 				...(typeof versionPin === "string" ? { versionPin } : {}),
 			}, { expectedRevision: expectedRevision!, id }));
-			const body = await mutationReply(updated);
-			return cleanupPending || committedUncertain
-				? reply.code(202).send({ ...body, ...(cleanupPending ? { credentialsCleanup: "pending" } : {}), ...(committedUncertain ? { commitState: "committed_readback" } : {}) })
-				: body;
+			return commitMutationReply(reply, outcome);
 		} catch (err) {
 			return notFoundOr400(reply, err);
 		}
@@ -946,13 +906,8 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 		if (!agent) return reply.code(404).send({ error: "agent not found" });
 		const binding = (agent.capabilityExtensions ?? []).find((b) => b.id === req.params.bindingId);
 		if (!binding) return reply.code(404).send({ error: `binding not found: ${req.params.bindingId}` });
-		const expectedRevision = req.body?.expectedRevision;
-		if (!Number.isSafeInteger(expectedRevision) || expectedRevision! < 0) {
-			return reply.code(400).send({ error: "修改绑定需要非负整数 expectedRevision" });
-		}
-		if (expectedRevision !== (agent.extensionRevision ?? 0)) {
-			return reply.code(409).send({ error: "绑定配置已变化，请核对最新值后重试", code: "binding_conflict" });
-		}
+		const expectedRevision = checkExpectedRevision(reply, agent, req.body?.expectedRevision, "修改绑定需要非负整数 expectedRevision", "绑定配置已变化，请核对最新值后重试");
+		if (expectedRevision === null) return;
 		const { enabled, config, activation, versionPin } = req.body ?? {};
 		if (activation !== undefined && activation !== "always" && activation !== "searchable") {
 			return reply.code(400).send({ error: 'activation 必须是 "always" | "searchable"' });
@@ -980,12 +935,9 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 				...(versionPin !== undefined ? { versionPin } : {}),
 				...(req.body?.secrets !== undefined || secretRefs !== undefined ? { secretRefs: secretRefs ?? {} } : {}),
 			};
-			const { agent: updated, cleanupPending, committedUncertain } = await commitBindingSecrets(agent.name, currentSecrets, changes, (id) =>
-				teams.patchCapabilityBinding(agent.name, binding.id, patch, { expectedRevision: expectedRevision!, id }));
-			const body = await mutationReply(updated);
-			return cleanupPending || committedUncertain
-				? reply.code(202).send({ ...body, ...(cleanupPending ? { credentialsCleanup: "pending" } : {}), ...(committedUncertain ? { commitState: "committed_readback" } : {}) })
-				: body;
+			const outcome = await commitBindingSecrets(agent.name, currentSecrets, changes, (id) =>
+				teams.patchCapabilityBinding(agent.name, binding.id, patch, { expectedRevision, id }));
+			return commitMutationReply(reply, outcome);
 		} catch (err) {
 			return notFoundOr400(reply, err);
 		}
@@ -1009,12 +961,9 @@ export function registerAgentsRoutes(app: FastifyInstance, teams: TeamsStore, de
 				}
 				const currentSecrets = credentials ? await credentials.getSecrets(agent.name) : {};
 				const changes = revokedBindingSecrets(binding.secretRefs, undefined, otherBindingSecretKeys(agent, { kind: "capability", id: binding.id }), currentSecrets);
-				const { agent: updated, cleanupPending, committedUncertain } = await commitBindingSecrets(agent.name, currentSecrets, changes, (id) =>
+				const outcome = await commitBindingSecrets(agent.name, currentSecrets, changes, (id) =>
 					teams.removeCapabilityBinding(agent.name, binding.id, { expectedRevision, id }));
-				const body = await mutationReply(updated);
-				return cleanupPending || committedUncertain
-					? reply.code(202).send({ ...body, ...(cleanupPending ? { credentialsCleanup: "pending" } : {}), ...(committedUncertain ? { commitState: "committed_readback" } : {}) })
-					: body;
+				return commitMutationReply(reply, outcome);
 			} catch (err) {
 				return notFoundOr400(reply, err);
 			}

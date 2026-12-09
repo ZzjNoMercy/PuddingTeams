@@ -1,4 +1,4 @@
-import type { DelegationRecord, DelegationStore, InteractionRecord } from "./delegation-store.js";
+import type { DelegationStore, InteractionRecord } from "./delegation-store.js";
 import type { InteractionResponse } from "./types.js";
 import { createHash } from "node:crypto";
 /** A single interaction error category, mappable to HTTP 4xx. */
@@ -108,14 +108,5 @@ export class InteractionBroker {
 			throw new InteractionError("not_pending", `interaction is ${current?.status ?? "missing"}`);
 		}
 		return { interaction: applied.record, replayed: false };
-	}
-
-	/** Advance the owning delegation when the interaction resolves. */
-	async advanceDelegation(interaction: InteractionRecord): Promise<DelegationRecord | undefined> {
-		const delegation = await this.store.getDelegation(interaction.delegationId);
-		if (!delegation) return undefined;
-		// Delegation 的执行轴和 Receipt 只能由 Runtime 在同一个终态事务里推进。
-		// Broker 只拥有 Interaction 聚合，不能自行签发 completed/cancelled 事实。
-		return delegation;
 	}
 }

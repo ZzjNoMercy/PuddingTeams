@@ -20,11 +20,11 @@ import {
 	type VerificationEnvironmentCopy,
 	type VerificationEnvironmentObservation,
 	type WorkspaceExecutionPolicy,
+	type WorkspaceExecutionScope,
 } from "./workspace-execution.js";
 import type {
 	AgentDriver,
 	AgentEvent,
-	AgentOperation,
 	DriverCapabilities,
 	InvocationContext,
 	InteractionResponse,
@@ -32,12 +32,27 @@ import type {
 	NormalizedResult,
 	WorkerActivity,
 } from "./types.js";
-import { workspaceHandoffNote } from "./workspace-result-context.js";
+/** Project platform observations into the model-visible body without promoting
+ * changed paths into artifacts, existence checks, or content acceptance. */
+export function workspaceHandoffNote(
+	delegation: Pick<DelegationRecord, "id" | "workspaceExecutionScopeId">,
+	changeSet: WorkspaceChangeSet | undefined,
+	scope: WorkspaceExecutionScope | undefined,
+): string {
+	if (!changeSet || !scope || changeSet.executionScopeId !== scope.id
+		|| delegation.workspaceExecutionScopeId !== scope.id || !delegationOwnerIds(changeSet).includes(delegation.id)) return "";
+	const paths = changeSet.changedPaths.filter((name) => {
+		const parts = name.split("/");
+		return !path.isAbsolute(name) && !parts.includes("..") && !parts.includes(".")
+			&& parts.some((part, i) => part === ".pudding" && parts[i + 1] === "handoff" && !!parts[i + 2]);
+	});
+	if (!paths.length) return "";
+	const limit = 20;
+	const observed = paths.slice(0, limit).map((name) => path.resolve(scope.executionRoot, name));
+	return `\n\n平台交付路径观测：${JSON.stringify({ workspaceChangeSetId: changeSet.id, mode: changeSet.mode, promotionState: changeSet.promotionState, executionRoot: scope.executionRoot, changedHandoffPaths: observed, omitted: Math.max(0, paths.length - limit) })}`
+		+ "\n这些是该 scope 相对基线的累计变更路径，可能包含删除；不是文件存在性或内容验收证明。路径属于执行目录；隔离执行未合入时不能视为目标 Workspace 产物。先核对这些路径的存在性和内容，再决定是否需要搬运；不能仅凭 Worker 文本中的 /workspace 路径推断宿主未落盘。未列出的路径也可能是未改变的已有交付物。";
+}
 import { redactText, redactValue } from "./redaction.js";
-import { issueCompileSandbox } from "../knowledge/compile-sandbox.js";
-import { fingerprintCompileSnapshot } from "../knowledge/compile-snapshot.js";
-import type { CompileJobStore } from "../knowledge/compile-jobs.js";
-import type { CompileJob } from "../knowledge/contracts.js";
 
 export interface DelegateInput {
 	windowId: string;
@@ -48,8 +63,7 @@ export interface DelegateInput {
 	invocationKind?: "manager_tool" | "direct_chat";
 	requestHash?: string;
 	contractHash?: string;
-	purpose?: "execution" | "verification" | "knowledge_compile";
-	compileJobId?: string;
+	purpose?: "execution" | "verification";
 	verificationId?: string;
 	verifiesSubmissionId?: string;
 	environmentProfileId?: string;
@@ -114,15 +128,6 @@ export interface RespondOutcome {
 export interface InteractionTTL {
 	/** 默认 24h；受上游更短 TTL 限制。 */
 	ttlMs: number;
-}
-
-/** Host-owned callbacks; an Agent/Manager never supplies these through a route. */
-export interface CompileAdmission {
-	jobs: CompileJobStore;
-	/** Must attest this exact instance against the currently loaded first-party factory. */
-	attestCompilerDriver: (job: CompileJob, driver: AgentDriver) => Promise<string | undefined>;
-	authorizeJob: (job: CompileJob) => Promise<void>;
-	validateCandidate: (job: CompileJob, outcome: RuntimeOutcome) => Promise<string>;
 }
 
 /** 同一 Session 已有 active/waiting Run 时的 409 语义冲突。 */
@@ -196,7 +201,6 @@ export class AgentRuntime {
 		/** Append-only worker activity timeline (optional in isolated tests). */
 		private readonly timeline?: DelegationTimelineStore,
 		private readonly workspaceExecution?: WorkspaceExecutionCoordinator,
-		private readonly compileAdmission?: CompileAdmission,
 	) {
 		this.broker = new InteractionBroker(delegations);
 	}
@@ -280,50 +284,9 @@ export class AgentRuntime {
 		if (activity) await this.timeline.append(delegation.id, activity).catch(() => undefined);
 	}
 
-	/** In-process per-session lock: one active/waiting run per sessionHandle. */
-	private acquireSession(sessionHandle: string, delegationId: string): boolean {
-		if (this.activeRuns.has(sessionHandle)) return false;
-		this.activeRuns.set(sessionHandle, delegationId);
-		return true;
-	}
-
-	/**
-	 * 排队用户输入的锁交接钩子（worker 执行 session 直接输入）：释放点在同一
-	 * 临界区先询问钩子；钩子返回 token 表示队列已取走队首，锁转由
-	 * `queue:<token>` 持有，后到委派依旧 conflict，先到用户输入先于后到委派。
-	 */
-	private sessionQueueHook?: (sessionHandle: string) => string | undefined;
-
-	setSessionQueueHook(hook: (sessionHandle: string) => string | undefined): void {
-		this.sessionQueueHook = hook;
-	}
-
-	/** 该 sessionHandle 的锁是否被占用（含排队交接中的 queue token）。 */
-	isSessionLocked(sessionHandle: string): boolean {
-		return this.activeRuns.has(sessionHandle);
-	}
-
-	/** 队列通道在非释放点（启动对账/空闲直投）认领空闲锁。 */
-	claimSessionForQueue(sessionHandle: string, token: string): boolean {
-		if (this.activeRuns.has(sessionHandle)) return false;
-		this.activeRuns.set(sessionHandle, `queue:${token}`);
-		return true;
-	}
-
-	/** 释放队列认领但未成功派发的锁；释放时同样先交接给下一个队首。 */
-	releaseSessionQueueClaim(sessionHandle: string, token: string): void {
-		if (this.activeRuns.get(sessionHandle) === `queue:${token}`) this.handoffOrDeleteSession(sessionHandle);
-	}
-
-	private handoffOrDeleteSession(sessionHandle: string): void {
-		const token = this.sessionQueueHook?.(sessionHandle);
-		if (token) this.activeRuns.set(sessionHandle, `queue:${token}`);
-		else this.activeRuns.delete(sessionHandle);
-	}
-
 	private releaseSession(sessionHandle: string, delegationId: string): void {
 		if (this.activeRuns.get(sessionHandle) !== delegationId) return;
-		this.handoffOrDeleteSession(sessionHandle);
+		this.activeRuns.delete(sessionHandle);
 	}
 
 	private trackRun(delegationId: string): () => void {
@@ -447,10 +410,6 @@ export class AgentRuntime {
 	private readonly toolCalls = new Map<string, { hash: string; outcome: Promise<RuntimeOutcome> }>();
 
 	async delegate(input: DelegateInput, ctx: InvocationContext): Promise<RuntimeOutcome> {
-		// Only the platform CompileJob coordinator may eventually issue this authority.
-		// A normal Manager/Invoker call cannot turn a worker into a protected compiler
-		// by supplying an InvocationContext field, even if the Driver accepts it.
-		if (ctx.protectedCompile) throw new Error("protected compile requires a platform CompileJob admission");
 		if (input.purpose !== undefined && input.purpose !== "execution" && input.purpose !== "verification") {
 			throw new Error("unsupported delegation purpose");
 		}
@@ -480,93 +439,7 @@ export class AgentRuntime {
 		try { return await outcome; } finally { this.toolCalls.delete(operationId); }
 	}
 
-	/** The only Runtime entry for a protected local compiler. Authority is loaded
-	 * from the durable Job, checked by the host, and reissued before Driver start. */
-	async runCompileJob(jobId: string): Promise<RuntimeOutcome> {
-		const admission = this.compileAdmission;
-		if (!admission) throw new Error("CompileJob admission is not configured");
-		const job = await admission.jobs.get(jobId);
-		if (!job || job.status !== "queued") throw new Error("CompileJob is not queued");
-		if (job.compilerRef !== "@puddingteams/connector-codex") {
-			throw new Error("CompileJob compiler package is not trusted");
-		}
-		await admission.authorizeJob(job);
-		const driver = await this.resolveDriver(job.agentId);
-		if (!driver || driver.id !== "codex" || (await driver.capabilities()).transport !== "spawn") {
-			throw new Error("CompileJob requires the reviewed local Codex Driver");
-		}
-		const assertCompilerDriver = async () => {
-			if (await admission.attestCompilerDriver(job, driver) !== job.compilerPackageSha256) {
-				throw new Error("CompileJob resolved Driver is not the reviewed loaded package");
-			}
-		};
-		await assertCompilerDriver();
-		await admission.jobs.claim(job.id);
-		const assertFrozenSource = async () => {
-			const actual = await fingerprintCompileSnapshot(job.sourceSnapshotRoot);
-			if (actual !== job.sourceSnapshotHash) throw new Error("CompileJob source snapshot changed");
-		};
-		let outcome: RuntimeOutcome;
-		try {
-			await assertFrozenSource();
-			const protectedCompile = await issueCompileSandbox({
-				jobId: job.id, sourceSnapshotRoot: job.sourceSnapshotRoot, stagingRoot: job.stagingRoot,
-				privateRoot: job.privateRoot, commandPath: job.commandPath, commandSha256: job.commandSha256,
-			});
-			outcome = await this.delegateInternal({
-				windowId: `knowledge:${job.id}`, cwdSnapshot: job.stagingRoot, managerSessionId: `knowledge:${job.id}`,
-				purpose: "knowledge_compile", compileJobId: job.id, agentId: job.agentId, agentRevision: job.agentRevision,
-				message: job.task, mode: "run", requestId: job.operationId, driver,
-				beforeDriverStart: async (delegation) => {
-					await assertFrozenSource();
-					await admission.authorizeJob(job);
-					await assertCompilerDriver();
-					await admission.jobs.bindDelegation(job.id, delegation.id);
-				},
-			}, { cwd: job.stagingRoot, env: protectedCompile.env, protectedCompile });
-		} catch (error) {
-			await admission.jobs.finish(job.id, "failed", { failureCode: error instanceof Error && error.message.includes("source snapshot") ? "source_snapshot_changed" : "runtime_start_failed" });
-			throw error;
-		}
-		if (outcome.status !== "completed") {
-			await admission.jobs.finish(job.id, "failed", { failureCode: outcome.result.status === "failed" ? outcome.result.errorCode ?? "worker_failed" : "worker_needs_input" });
-			return outcome;
-		}
-		let failureCode = "candidate_validation_failed";
-		try {
-			await assertFrozenSource();
-			failureCode = "compiler_package_changed";
-			await assertCompilerDriver();
-			// Binding, trust, Agent and accepted-source authority can change while
-			// the Driver runs. A successful model response cannot retain old access.
-			failureCode = "compile_authorization_changed";
-			await admission.authorizeJob(job);
-			failureCode = "candidate_validation_failed";
-			const candidateBatchId = await admission.validateCandidate(job, outcome);
-			await assertFrozenSource();
-			failureCode = "compiler_package_changed";
-			await assertCompilerDriver();
-			// Validation itself may take time; recheck before publishing the Job's
-			// candidate-ready state.
-			failureCode = "compile_authorization_changed";
-			await admission.authorizeJob(job);
-			failureCode = "candidate_validation_failed";
-			await admission.jobs.finish(job.id, "candidate_ready", { candidateBatchId });
-		} catch (error) {
-			await admission.jobs.finish(job.id, "failed", { failureCode: error instanceof Error && error.message.includes("source snapshot") ? "source_snapshot_changed" : failureCode });
-			throw error;
-		}
-		return outcome;
-	}
-
 	private async delegateInternal(input: DelegateInput, ctx: InvocationContext): Promise<RuntimeOutcome> {
-		if (input.purpose === "knowledge_compile") {
-			if (!input.compileJobId || !ctx.protectedCompile || ctx.protectedCompile.jobId !== input.compileJobId || input.mode !== "run" || input.sessionHandle) {
-				throw new Error("invalid CompileJob Runtime boundary");
-			}
-		} else if (ctx.protectedCompile || input.compileJobId) {
-			throw new Error("CompileJob authority cannot enter an ordinary delegation");
-		}
 		const driver = input.driver ?? (await this.resolveDriver(input.agentId));
 		if (!driver) throw new Error(`agent not found or no driver: ${input.agentId}`);
 		const driverCapabilities = await driver.capabilities();
@@ -613,7 +486,6 @@ export class AgentRuntime {
 			managerSessionId: input.managerSessionId,
 			managerToolCallId: input.managerToolCallId,
 			purpose: input.purpose ?? "execution",
-			compileJobId: input.compileJobId,
 			verificationId: input.verificationId,
 			verifiesSubmissionId: input.verifiesSubmissionId,
 			environmentProfileId: input.environmentProfileId,
@@ -653,7 +525,7 @@ export class AgentRuntime {
 				executionCwd: verificationEnvironment?.executionCwd,
 			});
 		} catch (error) {
-			if (knownSession && this.activeRuns.get(knownSession) === "pending") this.handoffOrDeleteSession(knownSession);
+			if (knownSession && this.activeRuns.get(knownSession) === "pending") this.activeRuns.delete(knownSession);
 			throw error;
 		}
 		const readOnlyPolicy = input.workspaceExecutionPolicy?.mode === "read_only_shared" ? input.workspaceExecutionPolicy : undefined;
@@ -675,7 +547,7 @@ export class AgentRuntime {
 				meta: { recoveryAction: "select_compatible_worker", userDecisionRequired: false },
 			};
 			const terminal = await this.sealTerminal(delegation, ["admitted"], "reported_failed", result, { ...ctx, cwd: input.cwdSnapshot });
-			if (knownSession) this.handoffOrDeleteSession(knownSession);
+			if (knownSession) this.activeRuns.delete(knownSession);
 			input.onCreated?.(terminal.record ?? delegation);
 			return { status: "failed", result, delegation: terminal.record ?? delegation };
 		}
@@ -721,7 +593,7 @@ export class AgentRuntime {
 					recoverable: true,
 				};
 				const terminal = await this.sealTerminal(delegation, ["admitted"], "reported_failed", blocked, { ...ctx, cwd: input.cwdSnapshot });
-				if (knownSession) this.handoffOrDeleteSession(knownSession);
+				if (knownSession) this.activeRuns.delete(knownSession);
 				return { status: "failed", result: blocked, delegation: terminal.record ?? delegation };
 			}
 		}
@@ -741,12 +613,12 @@ export class AgentRuntime {
 				const blocked: Exclude<NormalizedResult, NeedsInputResult> = {
 					agentId: input.agentId,
 					status: "blocked",
-					errorCode: input.purpose === "knowledge_compile" ? "compile_admission_failed" : "replacement_reservation_failed",
+					errorCode: "replacement_reservation_failed",
 					error: error instanceof Error ? error.message : String(error),
 					recoverable: true,
 				};
 				const terminal = await this.sealTerminal(delegation, ["running"], "reported_failed", blocked, { ...ctx, cwd: input.cwdSnapshot });
-				if (knownSession) this.handoffOrDeleteSession(knownSession);
+				if (knownSession) this.activeRuns.delete(knownSession);
 				return { status: "failed", result: blocked, delegation: terminal.record ?? delegation };
 			}
 		}
@@ -827,11 +699,11 @@ export class AgentRuntime {
 				let restart = false;
 				for await (const event of events) {
 					await markWorkerStarted();
-					if (!staleRetried && input.purpose !== "knowledge_compile" && knownSession && input.mode !== "run" && isStaleSessionFailure(event)) {
+					if (!staleRetried && knownSession && input.mode !== "run" && isStaleSessionFailure(event)) {
 						staleRetried = true;
 						restart = true;
 						this.releaseSession(sessionHandle ?? knownSession, delegation.id);
-						this.handoffOrDeleteSession(knownSession);
+						this.activeRuns.delete(knownSession);
 						sessionHandle = undefined;
 						await this.delegations.updateDelegation(delegation.id, { sessionHandle: undefined });
 						runCtx.onUpdate?.("worker 旧会话已失效，正在以新会话重试…", { running: true });
@@ -862,7 +734,7 @@ export class AgentRuntime {
 			}
 		} catch (err) {
 			if (sessionHandle) this.releaseSession(sessionHandle, delegation.id);
-			else if (knownSession) this.handoffOrDeleteSession(knownSession);
+			else if (knownSession) this.activeRuns.delete(knownSession);
 			if (ctx.signal?.aborted) {
 				const interrupted = await this.settleAbortedDriverStream(delegation, input.agentId, runCtx);
 				this.runControllers.delete(delegation.id);
@@ -903,7 +775,7 @@ export class AgentRuntime {
 		// 驱动没有产生边界事件（协议错误）。
 		await markWorkerStarted(false);
 		if (sessionHandle) this.releaseSession(sessionHandle, delegation.id);
-		else if (knownSession) this.handoffOrDeleteSession(knownSession);
+		else if (knownSession) this.activeRuns.delete(knownSession);
 		if (ctx.signal?.aborted) {
 			const interrupted = await this.settleAbortedDriverStream(delegation, input.agentId, runCtx);
 			this.runControllers.delete(delegation.id);
@@ -953,19 +825,35 @@ export class AgentRuntime {
 		ctx: InvocationContext,
 	): Promise<{ terminal: boolean; outcome: RuntimeOutcome }> {
 		return this.withDelegationTransition(delegation.id, () =>
-			this.handleEventUnlocked(event, delegation, sessionHandle, ctx),
+			this.consumeEventUnlocked(event, delegation, sessionHandle, ctx),
 		);
 	}
 
-	private async handleEventUnlocked(
+	private async consumeEventUnlocked(
 		event: AgentEvent,
 		delegation: DelegationRecord,
 		sessionHandle: string | undefined,
 		ctx: InvocationContext,
-	): Promise<{ terminal: boolean; outcome: RuntimeOutcome }> {
+	): Promise<{ terminal: boolean; outcome: RuntimeOutcome }>;
+	private async consumeEventUnlocked(
+		event: AgentEvent,
+		delegation: DelegationRecord,
+		sessionHandle: string | undefined,
+		ctx: InvocationContext,
+		interaction: InteractionRecord,
+	): Promise<{ terminal: boolean; outcome: RespondOutcome }>;
+	private async consumeEventUnlocked(
+		event: AgentEvent,
+		delegation: DelegationRecord,
+		sessionHandle: string | undefined,
+		ctx: InvocationContext,
+		interaction?: InteractionRecord,
+	): Promise<{ terminal: boolean; outcome: RuntimeOutcome | RespondOutcome }> {
 		const current = await this.delegations.getDelegation(delegation.id);
+		const withInteraction = <T extends Record<string, unknown>>(outcome: T) =>
+			(interaction ? { ...outcome, interaction } : outcome) as unknown as RuntimeOutcome | RespondOutcome;
 		if (current?.executionState === "cancelled") {
-			const effectiveSession = sessionHandle ?? current.sessionHandle;
+			const effectiveSession = interaction ? sessionHandle : (sessionHandle ?? current.sessionHandle);
 			if (effectiveSession) this.releaseSession(effectiveSession, delegation.id);
 			const result: NormalizedResult = {
 				agentId: delegation.agentId,
@@ -974,22 +862,23 @@ export class AgentRuntime {
 				error: "任务已取消",
 				recoverable: true,
 			};
-			return { terminal: true, outcome: { status: "failed", result, delegation: current } };
+			return { terminal: true, outcome: withInteraction({ status: "failed", result, delegation: current }) };
 		}
-			switch (event.type) {
+		switch (event.type) {
 			case "started": {
-				const patch = {
-					executionState: "running" as const,
-					revision: (current?.revision ?? delegation.revision) + 1,
-					...(event.runHandle ? { runHandle: event.runHandle } : {}),
-					...(event.sessionHandle ? { sessionHandle: event.sessionHandle } : {}),
-				};
-				if (current && ["admitted", "running", "waiting_input", "reconciling", "observation_lost"].includes(current.executionState)) {
-					await this.delegations.transitionDelegation(delegation.id, [current.executionState], patch);
-				}
-				// 记录 run 锁（若 driver 给出 sessionHandle）。
-				if (event.sessionHandle && !this.activeRuns.has(event.sessionHandle)) {
-					this.activeRuns.set(event.sessionHandle, delegation.id);
+				if (!interaction) {
+					const patch = {
+						executionState: "running" as const,
+						revision: (current?.revision ?? delegation.revision) + 1,
+						...(event.runHandle ? { runHandle: event.runHandle } : {}),
+						...(event.sessionHandle ? { sessionHandle: event.sessionHandle } : {}),
+					};
+					if (current && ["admitted", "running", "waiting_input", "reconciling", "observation_lost"].includes(current.executionState)) {
+						await this.delegations.transitionDelegation(delegation.id, [current.executionState], patch);
+					}
+					if (event.sessionHandle && !this.activeRuns.has(event.sessionHandle)) {
+						this.activeRuns.set(event.sessionHandle, delegation.id);
+					}
 				}
 				return { terminal: false, outcome: undefined as unknown as RuntimeOutcome };
 			}
@@ -998,92 +887,99 @@ export class AgentRuntime {
 				return { terminal: false, outcome: undefined as unknown as RuntimeOutcome };
 			}
 			case "input_required": {
-				if (delegation.purpose === "knowledge_compile") {
-					const failed: NormalizedResult = { agentId: delegation.agentId, status: "failed", errorCode: "compile_interaction_forbidden",
-						error: "knowledge compiler cannot request an interactive approval", recoverable: false };
-					const transition = await this.sealTerminal(delegation, ["running", "reconciling"], "reported_failed", failed, ctx);
-					if (transition.applied) await this.recordBoundary(delegation, { type: "failed", result: failed });
-					return { terminal: true, outcome: { status: "failed", result: failed, delegation: transition.record ?? delegation } };
-				}
 				const publicResult = redactValue(event.result);
-				// C1/H1：runHandle/sessionHandle 只可能出现在 boundary result 里
-				// （真实 driver 的 started 事件不带这些），必须从这里落盘，否则
-				// respond 无 runHandle、续接无 sessionHandle。
 				const effectiveRun = event.result.runHandle ?? current?.runHandle ?? delegation.runHandle;
 				const effectiveSession = event.result.sessionHandle ?? sessionHandle ?? current?.sessionHandle ?? delegation.sessionHandle;
-					const transitioned = await this.delegations.transitionDelegation(delegation.id, ["running", "reconciling"], {
-						executionState: "waiting_input",
-					revision: (current?.revision ?? delegation.revision ?? 0) + 1,
-					sessionHandle: effectiveSession,
-					runHandle: effectiveRun,
-					result: undefined,
-				});
+				const transitioned = await this.delegations.transitionDelegation(
+					delegation.id,
+					interaction ? ["running", "waiting_input"] : ["running", "reconciling"],
+					interaction
+						? { executionState: "waiting_input", revision: (current?.revision ?? delegation.revision ?? 0) + 1 }
+						: {
+							executionState: "waiting_input",
+							revision: (current?.revision ?? delegation.revision ?? 0) + 1,
+							sessionHandle: effectiveSession,
+							runHandle: effectiveRun,
+							result: undefined,
+						},
+				);
 				if (!transitioned.applied) {
 					const record = transitioned.record ?? delegation;
-					const result = this.conflictResult(record);
-					return { terminal: true, outcome: { status: "failed", result, delegation: record } };
+					return { terminal: true, outcome: withInteraction({ status: "failed", result: this.conflictResult(record), delegation: record }) };
 				}
-				const interaction = await this.persistInteraction(delegation, publicResult, event.providerState);
-				if (effectiveSession) this.activeRuns.set(effectiveSession, delegation.id);
+				let nextInteraction: InteractionRecord;
+				if (interaction) {
+					const updated = await this.delegations.updateInteraction(interaction.id, {
+						status: "pending",
+						revision: interaction.revision + 1,
+						requests: publicResult.interaction.requests,
+						consumedRequestId: undefined,
+						consumedPayloadHash: undefined,
+					});
+					if (event.providerState) {
+						await this.secrets.setProviderState(interaction.id, {
+							delegationId: delegation.id,
+							agentId: delegation.agentId,
+							runHandle: delegation.runHandle ?? event.result.runHandle,
+							needsId: event.result.interaction.id,
+							...event.providerState,
+						});
+					}
+					nextInteraction = updated ?? interaction;
+				} else {
+					nextInteraction = await this.persistInteraction(delegation, publicResult, event.providerState);
+					if (effectiveSession) this.activeRuns.set(effectiveSession, delegation.id);
+				}
 				await this.recordBoundary(delegation, { ...event, result: publicResult });
 				return {
 					terminal: true,
 					outcome: {
 						status: "needs_input",
 						result: publicResult,
-						delegation: transitioned.record!,
-						interaction,
+						delegation: transitioned.record ?? delegation,
+						interaction: nextInteraction,
 					},
 				};
 			}
-			case "completed": {
+			case "completed":
+			case "failed": {
+				const isCompleted = event.type === "completed";
 				const publicResult = redactValue(event.result);
-				// H1：优先采用 boundary result 的 sessionHandle（run 模式 started
-				// 不带 session），否则续接会丢失 worker session。
-				const effectiveSession = event.result.sessionHandle ?? sessionHandle ?? current?.sessionHandle ?? delegation.sessionHandle;
-				// outcome 必须带更新后的 delegation：invoker 据 delegation.sessionHandle
-				// 写 workerBindings 续接记忆（否则 run 模式永远丢失 sessionHandle）。
-					const terminalBase = current ?? delegation;
-					const transitioned = await this.sealTerminal(
-						terminalBase,
-						["running", "cancel_requested", "reconciling"],
-						"reported_completed",
-						publicResult,
-						ctx,
-						{ sessionHandle: effectiveSession, runHandle: event.result.runHandle ?? current?.runHandle ?? delegation.runHandle },
-					);
+				const effectiveSession = interaction
+					? sessionHandle
+					: (event.result.sessionHandle ?? sessionHandle ?? current?.sessionHandle ?? delegation.sessionHandle);
+				const allowedStates: ExecutionState[] = interaction
+					? ["running", "waiting_input", "cancel_requested"]
+					: ["running", "cancel_requested", "reconciling"];
+				const targetState: ExecutionState = isCompleted
+					? "reported_completed"
+					: (publicResult.status === "cancelled" ? "cancelled" : "reported_failed");
+				const handlePatch = interaction
+					? (isCompleted ? { sessionHandle } : undefined)
+					: { sessionHandle: effectiveSession, runHandle: event.result.runHandle ?? current?.runHandle ?? delegation.runHandle };
+				const transitioned = await this.sealTerminal(current ?? delegation, allowedStates, targetState, publicResult, ctx, handlePatch);
 				if (!transitioned.applied) {
 					const record = transitioned.record ?? delegation;
-					const result = this.conflictResult(record);
-					return { terminal: true, outcome: { status: "failed", result, delegation: record } };
+					return { terminal: true, outcome: withInteraction({ status: "failed", result: this.conflictResult(record), delegation: record }) };
+				}
+				if (interaction) {
+					await this.secrets.removeProviderState(interaction.id);
+					await this.delegations.updateInteraction(interaction.id, { status: isCompleted ? "approved" : "failed" });
 				}
 				if (effectiveSession) this.releaseSession(effectiveSession, delegation.id);
-					await this.recordBoundary(delegation, { ...event, result: publicResult });
-					return { terminal: true, outcome: { status: "completed", result: publicResult, delegation: transitioned.record! } };
-			}
-			case "failed": {
-				const publicResult = redactValue(event.result);
-				// H1：采用 boundary result 的 sessionHandle，避免 run 模式丢 session。
-				const effectiveSession = event.result.sessionHandle ?? sessionHandle ?? current?.sessionHandle ?? delegation.sessionHandle;
-					const terminalBase = current ?? delegation;
-					const transitioned = await this.sealTerminal(
-						terminalBase,
-						["running", "cancel_requested", "reconciling"],
-						publicResult.status === "cancelled" ? "cancelled" : "reported_failed",
-						publicResult,
-						ctx,
-						{ sessionHandle: effectiveSession, runHandle: event.result.runHandle ?? current?.runHandle ?? delegation.runHandle },
-					);
-				if (!transitioned.applied) {
-					const record = transitioned.record ?? delegation;
-					const result = this.conflictResult(record);
-					return { terminal: true, outcome: { status: "failed", result, delegation: record } };
-				}
-					if (effectiveSession) this.releaseSession(effectiveSession, delegation.id);
-					await this.recordBoundary(delegation, { ...event, result: publicResult });
+				await this.recordBoundary(
+					delegation,
+					event.type === "completed"
+						? { ...event, result: publicResult as typeof event.result }
+						: { ...event, result: publicResult as typeof event.result },
+				);
 				return {
 					terminal: true,
-						outcome: { status: "failed", result: publicResult, delegation: transitioned.record! },
+					outcome: withInteraction(
+						event.type === "completed"
+							? { status: "completed", result: publicResult as typeof event.result, delegation: transitioned.record! }
+							: { status: "failed", result: publicResult as typeof event.result, delegation: transitioned.record! },
+					),
 				};
 			}
 		}
@@ -1745,125 +1641,8 @@ export class AgentRuntime {
 		ctx: InvocationContext,
 	): Promise<{ terminal: boolean; outcome: RespondOutcome }> {
 		return this.withDelegationTransition(delegation.id, () =>
-			this.respondEventUnlocked(event, interaction, delegation, sessionHandle, ctx),
+			this.consumeEventUnlocked(event, delegation, sessionHandle, ctx, interaction),
 		);
-	}
-
-	private async respondEventUnlocked(
-		event: AgentEvent,
-		interaction: InteractionRecord,
-		delegation: DelegationRecord,
-		sessionHandle: string | undefined,
-		ctx: InvocationContext,
-	): Promise<{ terminal: boolean; outcome: RespondOutcome }> {
-		const current = await this.delegations.getDelegation(delegation.id);
-		if (current?.executionState === "cancelled") {
-			if (sessionHandle) this.releaseSession(sessionHandle, delegation.id);
-			const result: NormalizedResult = {
-				agentId: delegation.agentId,
-				status: "cancelled",
-				errorCode: "cancelled",
-				error: "任务已取消",
-				recoverable: true,
-			};
-			return { terminal: true, outcome: { status: "failed", result, delegation: current, interaction } };
-		}
-		switch (event.type) {
-			case "progress":
-				ctx.onUpdate?.(redactText(event.message), { running: true });
-				return { terminal: false, outcome: undefined as unknown as RespondOutcome };
-			case "completed": {
-				const publicResult = redactValue(event.result);
-				const transitioned = await this.sealTerminal(
-					current ?? delegation,
-					["running", "waiting_input", "cancel_requested"],
-					"reported_completed",
-					publicResult,
-					ctx,
-					{ sessionHandle },
-				);
-				if (!transitioned.applied) {
-					const record = transitioned.record ?? delegation;
-					const result = this.conflictResult(record);
-					return { terminal: true, outcome: { status: "failed", result, delegation: record, interaction } };
-				}
-				await this.secrets.removeProviderState(interaction.id);
-				await this.delegations.updateInteraction(interaction.id, { status: "approved" });
-				if (sessionHandle) this.releaseSession(sessionHandle, delegation.id);
-				await this.recordBoundary(delegation, { ...event, result: publicResult });
-				return {
-					terminal: true,
-					outcome: { status: "completed", result: publicResult, delegation: transitioned.record!, interaction },
-				};
-			}
-			case "failed": {
-				const publicResult = redactValue(event.result);
-				const transitioned = await this.sealTerminal(
-					current ?? delegation,
-					["running", "waiting_input", "cancel_requested"],
-					publicResult.status === "cancelled" ? "cancelled" : "reported_failed",
-					publicResult,
-					ctx,
-				);
-				if (!transitioned.applied) {
-					const record = transitioned.record ?? delegation;
-					const result = this.conflictResult(record);
-					return { terminal: true, outcome: { status: "failed", result, delegation: record, interaction } };
-				}
-				await this.secrets.removeProviderState(interaction.id);
-				await this.delegations.updateInteraction(interaction.id, { status: "failed" });
-				if (sessionHandle) this.releaseSession(sessionHandle, delegation.id);
-				await this.recordBoundary(delegation, { ...event, result: publicResult });
-				return {
-					terminal: true,
-					outcome: { status: "failed", result: publicResult, delegation: transitioned.record!, interaction },
-				};
-			}
-			case "input_required": {
-				const publicResult = redactValue(event.result);
-				const transitioned = await this.delegations.transitionDelegation(delegation.id, ["running", "waiting_input"], {
-					executionState: "waiting_input",
-					revision: (current?.revision ?? delegation.revision ?? 0) + 1,
-				});
-				if (!transitioned.applied) {
-					const record = transitioned.record ?? delegation;
-					const result = this.conflictResult(record);
-					return { terminal: true, outcome: { status: "failed", result, delegation: record, interaction } };
-				}
-				// 再次需要输入：更新同一 interaction 的 request 集合，保持 pending，
-				// 并刷新加密 provider state（新 continuation token）。
-				const updated = await this.delegations.updateInteraction(interaction.id, {
-					status: "pending",
-					revision: interaction.revision + 1,
-					requests: publicResult.interaction.requests,
-					// L1：回到 pending 必须清掉 consumedRequestId，否则第二轮提交
-					// 复用同一 requestId 会被误判为幂等重放。
-					consumedRequestId: undefined,
-					consumedPayloadHash: undefined,
-				});
-				if (event.providerState) {
-					await this.secrets.setProviderState(interaction.id, {
-						delegationId: delegation.id,
-						agentId: delegation.agentId,
-						runHandle: delegation.runHandle ?? event.result.runHandle,
-						needsId: event.result.interaction.id,
-						...event.providerState,
-					});
-				}
-				await this.recordBoundary(delegation, { ...event, result: publicResult });
-				return {
-					terminal: true,
-					outcome: {
-						status: "needs_input",
-						result: publicResult,
-						delegation: transitioned.record ?? delegation,
-						interaction: updated ?? interaction,
-					},
-				};
-			}
-			case "started":
-				return { terminal: false, outcome: undefined as unknown as RespondOutcome };
-		}
 	}
 
 	private async expireDelegationInteractions(delegationId: string): Promise<void> {

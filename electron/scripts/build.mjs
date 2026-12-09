@@ -12,22 +12,27 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outdir = path.join(root, "dist");
-mkdirSync(outdir, { recursive: true });
 
-await build({
-	entryPoints: {
-		main: path.join(root, "src", "main.ts"),
-		preload: path.join(root, "src", "preload.ts"),
-	},
-	outdir,
-	outExtension: { ".js": ".cjs" },
-	bundle: true,
-	platform: "node",
-	format: "cjs",
-	target: "node22",
-	external: ["electron"],
-	sourcemap: true,
-	logLevel: "warning",
-});
+export async function buildElectron() {
+	mkdirSync(outdir, { recursive: true });
+	await build({
+		entryPoints: {
+			main: path.join(root, "src", "main.ts"),
+			preload: path.join(root, "src", "preload.ts"),
+		},
+		outdir,
+		outExtension: { ".js": ".cjs" },
+		bundle: true,
+		platform: "node",
+		format: "cjs",
+		target: "node22",
+		external: ["electron"],
+		sourcemap: true,
+		logLevel: "warning",
+	});
+}
 
-console.log("✓ electron main/preload → dist/main.cjs, dist/preload.cjs");
+if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1] ?? "")) {
+	await buildElectron();
+	console.log("✓ electron main/preload → dist/main.cjs, dist/preload.cjs");
+}

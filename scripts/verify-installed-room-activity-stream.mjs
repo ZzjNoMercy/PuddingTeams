@@ -1,26 +1,19 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp } from 'node:fs/promises';
-import path from 'node:path';
-import { promisify } from 'node:util';
 import { registerCodexFixture, registerPiWorkerFixture } from './installed-worker-fixture.mjs';
+import { createInstalledHarness, startMockServer, waitForBrowserHold, waitUntil } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-const mode = process.argv[3] ?? 'verify';
-if (!cli || !path.isAbsolute(cli) || !['verify', 'browser-hold'].includes(mode)) throw new Error('Usage: node scripts/verify-installed-room-activity-stream.mjs /absolute/path/to/puddingteams [verify|browser-hold]');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-activity-stream-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
-const sockets = new Set();
-const track = (server) => server.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-const listen = async (server) => { track(server); await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); }); return server.address().port; };
-const close = async (server) => { for (const socket of sockets) socket.destroy(); await new Promise((resolve) => server.close(resolve)); };
+const { cli, mode, home, base, ok, start, stop } = await createInstalledHarness({
+  prefix: 'puddingteams-activity-stream-',
+  usage: 'node scripts/verify-installed-room-activity-stream.mjs /absolute/path/to/puddingteams [verify|browser-hold]',
+  modes: ['verify', 'browser-hold'],
+  defaultMode: 'verify',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+  timeoutMs: 20_000,
+  idempotency: (_method, route, body) => route.endsWith('/messages') || (route === '/api/rooms' && body?.type === 'group'),
+});
 const pending = [];
 let modelCalls = 0;
-const model = createServer(async (req, res) => {
+const model = await startMockServer(async (req, res) => {
   if (mode === 'browser-hold' && req.method === 'GET' && req.url === '/__fixture/pending') {
     return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(pending.map((item) => item.prompt)));
   }
@@ -45,24 +38,13 @@ const model = createServer(async (req, res) => {
   if (prompt.includes('请为下面这段对话')) { send({ content: '活动验证标题' }); send({}, 'stop'); res.end('data: [DONE]\n\n'); return; }
   pending.push({ prompt, release: () => { send({ content: '最终回答' }); send({}, 'stop'); res.end('data: [DONE]\n\n'); } });
 });
-const modelPort = await listen(model);
-const reserve = createTcpServer();
-const port = await listen(reserve);
-await close(reserve);
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body) => {
-  const response = await fetch(base + route, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(route.endsWith('/messages') || (route === '/api/rooms' && body?.type === 'group') ? { 'idempotency-key': randomUUID() } : {}) }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body) => { const result = await request(method, route, body); assert.equal(result.status, 200, `${method} ${route}: ${JSON.stringify(result.body)}`); return result.body; };
-const waitFor = async (fn, label) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { const value = await fn(); if (value) return value; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(`timeout waiting for ${label}; modelCalls=${modelCalls}, pending=${pending.length}`); };
+const modelPort = model.port;
+const waitFor = (fn, label) => waitUntil(fn, { timeoutMs: 15_000, message: `timeout waiting for ${label}; modelCalls=${modelCalls}, pending=${pending.length}` });
 const rooms = async () => (await ok('GET', '/api/rooms')).rooms;
 const roomOf = (list, id) => { const room = list.find((item) => item.id === id); assert.ok(room); return room; };
 const finish = (text) => { const index = pending.findIndex((item) => item.prompt.includes(text)); assert.ok(index >= 0, `model response for ${text} must be pending`); pending.splice(index, 1)[0].release(); };
-let started = false;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   await registerPiWorkerFixture(base);
   await registerCodexFixture(base);
   const catalog = await ok('GET', '/api/providers/custom');
@@ -136,10 +118,8 @@ try {
     hasUnreadActivity: room.hasUnreadActivity,
     unreadSessionId: room.unreadSessionId,
   });
-  await run(cli, ['stop'], { env, timeout: 20_000 });
-  started = false;
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await stop();
+  await start();
   for (const roomId of [direct.id, group.id]) {
     const expected = durableFields(roomOf(beforeRestart, roomId));
     for (let replay = 0; replay < 3; replay++) {
@@ -170,15 +150,9 @@ try {
     crossProject = { workspaceA: workspaceA.id, workspaceB: workspaceB.id, roomA: roomA.id, roomB: roomB.id };
   }
   console.log(JSON.stringify({ home, base, modelControlUrl: mode === 'browser-hold' ? `http://127.0.0.1:${modelPort}/__fixture` : undefined, cli, mode, firstGroup: direct.id, secondGroup: group.id, firstActivitySession: completedDirect.activitySessionId, firstActiveSession: completedDirect.activeSession, firstUserRevision: directRevision, firstFinalRevision: completedDirect.activityRevision, secondUserRevision: groupStreaming.activityRevision, secondFinalRevision: groupDone.activityRevision, modelCalls, stableDuringRenameAndRead: true, stableAfterColdRestartAndReplay: true, crossProject }, null, 2));
-  if (mode === 'browser-hold') {
-    await new Promise((resolve) => {
-      process.once('SIGINT', resolve);
-      process.once('SIGTERM', resolve);
-      setTimeout(resolve, 15 * 60_000).unref();
-    });
-  }
+  if (mode === 'browser-hold') await waitForBrowserHold();
 } finally {
   while (pending.length) pending.shift().release();
-  if (started) await run(cli, ['stop'], { env, timeout: 20_000 }).catch(() => {});
-  await close(model);
+  await stop();
+  await model.close();
 }

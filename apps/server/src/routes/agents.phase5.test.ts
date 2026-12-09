@@ -364,12 +364,6 @@ test("Phase5: PuddingClaw Connector 不接受未声明 secret，revision 与 aff
 	assert.equal(typeof body.affectedSessions.reloadPending, "number");
 	assert.deepEqual(await credentials.listConfigured("puddingclaw"), []);
 
-	// GET 返回绑定 + contribution manifest。
-	const get = await app.inject({ method: "GET", url: "/api/agents/puddingclaw/connector" });
-	const got = get.json() as { connector: { connectorId: string }; extension: { kind: string } };
-	assert.equal(got.connector.connectorId, "puddingclaw");
-	assert.equal(got.extension.kind, "connector");
-
 	// 未安装的 extension 拒绝绑定。
 	const bad = await app.inject({
 		method: "PUT",

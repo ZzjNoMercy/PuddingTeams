@@ -31,7 +31,6 @@ test("Calendar CRUD: lost-response replay, conflict, cancellation and cold reope
 		const remaining = await new CalendarStore(root).list("owner");
 		assert.equal(remaining.length, 1); assert.equal(remaining[0]!.status, "cancelled");
 		assert.equal((await app.inject({ method: "PUT", url, payload: { operationId: "resurrect", expectedRevision: 3, event: timed } })).statusCode, 409);
-		assert.equal((await app.inject({ method: "GET", url: "/api/calendar/sources" })).json().sources.length, 1);
 	} finally { await app.close(); await rm(root, { recursive: true, force: true }); }
 });
 

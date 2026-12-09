@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { KnowledgeBinding } from "./contracts.js";
 import { resolveEffectiveSchema } from "./schema-impact.js";
 import { validateTeamsSchema, type TeamsSchemaPreset } from "./schema-presets.js";
@@ -9,11 +10,7 @@ import { validateTeamsSchema, type TeamsSchemaPreset } from "./schema-presets.js
 const MAX_SCHEMA_BYTES = 1024 * 1024;
 const pendingByRoot = new Map<string, Promise<void>>();
 
-export class SchemaWriteError extends Error {
-	constructor(readonly code: "schema_invalid" | "baseline_conflict" | "capability_unavailable", message: string, readonly details?: string[]) {
-		super(message);
-	}
-}
+export class SchemaWriteError extends DomainError<"schema_invalid" | "baseline_conflict" | "capability_unavailable"> {}
 
 /** Replace only the registered root schema; never write wiki/ or raw/. */
 export async function writeTeamsSchema(binding: KnowledgeBinding, input: TeamsSchemaPreset, expectedHash: string): Promise<TeamsSchemaPreset> {

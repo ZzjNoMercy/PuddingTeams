@@ -1,12 +1,9 @@
 import { createHash } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 
-export class KnowledgeObjectError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found" | "integrity_error", message: string) {
-		super(message);
-	}
-}
+export class KnowledgeObjectError extends DomainError<"invalid_input" | "not_found" | "integrity_error"> {}
 
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 

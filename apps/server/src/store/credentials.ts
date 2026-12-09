@@ -4,9 +4,10 @@ import {
 	randomBytes,
 	type CipherKey,
 } from "node:crypto";
-import { mkdir, readFile, rename, writeFile, chmod, open, unlink } from "node:fs/promises";
+import { mkdir, readFile, writeFile, chmod, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { syncDirectory as syncDir, writeAtomicJson } from "./atomic-json.js";
 
 interface CredentialsFile {
 	version: number;
@@ -134,53 +135,23 @@ export class CredentialsStore {
 	}
 
 	private async writeFile(data: CredentialsFile): Promise<void> {
-		await mkdir(this.dir, { recursive: true });
-		const tmp = `${this.credsFile}.${randomUUID().slice(0, 8)}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		try {
-			handle = await open(tmp, "wx", 0o600);
-			await handle.writeFile(JSON.stringify(data, null, 2) + "\n");
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(tmp, this.credsFile);
-			this.filePromise = Promise.resolve(data);
-			await this.syncDirectory();
-		} catch (error) {
-			await handle?.close().catch(() => undefined);
-			await unlink(tmp).catch(() => undefined);
-			throw error;
-		}
+		await writeAtomicJson(this.credsFile, data, { pretty: true, dirSync: false });
+		this.filePromise = Promise.resolve(data);
+		await this.syncDirectory();
 	}
 
 	private async syncDirectory(): Promise<void> {
-		let dir: Awaited<ReturnType<typeof open>> | undefined;
 		try {
-			dir = await open(this.dir, "r");
-			await dir.sync();
+			await syncDir(this.dir);
 		} catch (error) {
 			this.needsRecovery = true;
 			throw error;
-		} finally { await dir?.close(); }
+		}
 	}
 
 	private async writeBindingTransaction(record: BindingTransaction): Promise<void> {
-		await mkdir(this.dir, { recursive: true });
-		const temp = `${this.bindingTransactionFile}.${randomUUID()}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
-		try {
-			handle = await open(temp, "wx", 0o600);
-			await handle.writeFile(JSON.stringify(record) + "\n");
-			await handle.sync();
-			await handle.close();
-			handle = undefined;
-			await rename(temp, this.bindingTransactionFile);
-			await this.syncDirectory();
-		} catch (error) {
-			await handle?.close().catch(() => undefined);
-			await unlink(temp).catch(() => undefined);
-			throw error;
-		}
+		await writeAtomicJson(this.bindingTransactionFile, record, { dirSync: false });
+		await this.syncDirectory();
 	}
 
 	private async readBindingTransaction(): Promise<BindingTransaction | null> {

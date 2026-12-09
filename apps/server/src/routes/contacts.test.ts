@@ -9,12 +9,11 @@ import { KnowledgeAcceptanceStore } from "../knowledge/acceptance.js";
 import { KnowledgeObjectStore } from "../knowledge/objects.js";
 import { KnowledgeObservationService } from "../knowledge/observation.js";
 import { KnowledgeSearchIndex } from "../knowledge/search-index.js";
-import { ContactsProjection } from "../knowledge/contacts.js";
+import { ContactsProjection, resolveContactAvatar, withContactAvatar } from "../knowledge/contacts.js";
 import { copySchemaPreset } from "../knowledge/schema-presets.js";
 import { registerContactsRoutes } from "./contacts.js";
 import { localViewerIdentity } from "./identity.js";
 import { KnowledgeHistoryStore } from "../knowledge/history-store.js";
-import { resolveContactAvatar, withContactAvatar } from "../knowledge/contact-avatar.js";
 async function fixture(files: Record<string, string>) {
  const base = await mkdtemp(path.join(tmpdir(), "pt-contacts-")), root = path.join(base, "people");
  await mkdir(root); await writeFile(path.join(root, "wiki.schema.json"), JSON.stringify(copySchemaPreset("people")));

@@ -29,6 +29,7 @@ import type { AgentConfig, AgentConnectorBinding, AgentProbeResult, CatalogEntry
 import { agentDisplayName, isConnectorProbe } from "@/lib/types";
 import { ManagerAvatar, WorkerAvatar } from "@/components/chat/worker-avatar";
 import { ConfigSchemaForm, SecretSchemaFields } from "@/components/agents/form-parts";
+import { AgentDeleteDialog, AgentDisableConflictDialog } from "@/components/agents/agent-action-dialogs";
 import { AgentSetupUnconfirmedError, createAgentWithInitialSecrets } from "@/components/agents/create-agent-flow";
 import { acquireAgentCreateAttempt, agentCreateDigest, clearAgentCreateAttempt, type AgentCreateAttempt } from "@/components/agents/agent-create-attempt";
 import {
@@ -715,73 +716,26 @@ export function AgentsPane() {
 
 			<CreateAgentDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={refresh} />
 
-			{/* 删除确认 */}
-			<Dialog open={pendingDelete !== null} onOpenChange={(open) => { if (!open && !deleting) setPendingDelete(null); }}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>删除智能体</DialogTitle>
-						<DialogDescription>
-							删除「{pendingDelete ? agentDisplayName(pendingDelete) : ""}」的配置？现有会话保留历史信息，删除后无法恢复此 Agent。
-						</DialogDescription>
-					</DialogHeader>
-					{pendingDelete?.enabled !== false ? <p className="text-sm text-muted-foreground">请先停用此 Agent，处理进行中的 Run，再删除。</p> : null}
-					{deleteError ? <p role="alert" className="text-sm text-destructive">{deleteError}</p> : null}
-					{deleteRuns.length > 0 ? (
-						<div className="flex flex-col gap-1 text-xs text-muted-foreground">
-							{deleteRuns.map((run) => <div key={run.delegationId} className="font-mono">{run.delegationId} · {run.executionState} · 窗口 {run.windowId}</div>)}
-						</div>
-					) : null}
-					<DialogFooter>
-						<Button type="button" variant="ghost" disabled={deleting} onClick={() => setPendingDelete(null)}>
-							取消
-						</Button>
-						<Button type="button" variant="destructive" disabled={deleting || pendingDelete?.enabled !== false} onClick={() => void handleDelete()}>
-							{deleting ? <LoaderIcon className="size-4 animate-spin" /> : null}{deleteRuns.length > 0 ? "重新检查并删除" : "删除"}
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<AgentDeleteDialog
+				open={pendingDelete !== null}
+				onOpenChange={(open) => { if (!open) setPendingDelete(null); }}
+				displayName={pendingDelete ? agentDisplayName(pendingDelete) : ""}
+				enabled={pendingDelete?.enabled !== false}
+				error={deleteError}
+				runs={deleteRuns}
+				deleting={deleting}
+				onConfirm={() => void handleDelete()}
+			/>
 
-			{/* 禁用 409：进行中 Run 的保留/取消选择 */}
-			<Dialog open={enableConflict !== null} onOpenChange={(open) => !open && setEnableConflict(null)}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>停用「{enableConflict?.agent.name}」</DialogTitle>
-						<DialogDescription>{enableConflict?.message}</DialogDescription>
-					</DialogHeader>
-					{enableConflict && enableConflict.runs.length > 0 ? (
-						<div className="flex flex-col gap-1">
-							<span className="text-sm text-muted-foreground">进行中 / 等待审批的 Run：</span>
-							{enableConflict.runs.map((run) => (
-								<div key={run.delegationId} className="font-mono text-xs text-muted-foreground">
-									{run.delegationId} · {run.executionState} · 窗口 {run.windowId}
-								</div>
-							))}
-						</div>
-					) : null}
-					<DialogFooter>
-						<Button type="button" variant="ghost" disabled={resolving} onClick={() => setEnableConflict(null)}>
-							取消
-						</Button>
-						<Button
-							type="button"
-							variant="outline"
-							disabled={resolving || !enableConflict}
-							onClick={() => enableConflict && void applyEnabled(enableConflict.agent, false, "keep")}
-						>
-							保留 Run 并停用
-						</Button>
-						<Button
-							type="button"
-							variant="destructive"
-							disabled={resolving || !enableConflict}
-							onClick={() => enableConflict && void applyEnabled(enableConflict.agent, false, "cancel")}
-						>
-							取消 Run 并停用
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<AgentDisableConflictDialog
+				open={enableConflict !== null}
+				onOpenChange={(open) => { if (!open) setEnableConflict(null); }}
+				title={`停用「${enableConflict?.agent.name ?? ""}」`}
+				message={enableConflict?.message ?? ""}
+				runs={enableConflict?.runs ?? []}
+				busy={resolving || !enableConflict}
+				onResolve={(policy) => { if (enableConflict) void applyEnabled(enableConflict.agent, false, policy); }}
+			/>
 		</div>
 	);
 }

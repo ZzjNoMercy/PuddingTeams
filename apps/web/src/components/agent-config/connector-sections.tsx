@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
 	ApiConflictError,
@@ -1038,55 +1038,38 @@ function BindingCard({
 
 			{probe ? <BindingProbeView probe={probe} /> : null}
 
-			<Dialog open={installPrompt !== null} onOpenChange={(open) => { if (!open && busy !== "install-cli") setInstallPrompt(null); }}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>{installPrompt?.action.confirmation?.title ?? "安装飞书 CLI？"}</DialogTitle>
-						<DialogDescription>{installPrompt?.action.confirmation?.description ?? installPrompt?.action.description}</DialogDescription>
-					</DialogHeader>
-					{busy === "install-cli" ? (
-						<div className="flex items-center gap-3 rounded-xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm">
-							<LoaderIcon className="size-4 shrink-0 animate-spin text-primary" />
-							<div><div className="font-medium">正在安装飞书官方 CLI…</div><p className="mt-0.5 text-xs text-muted-foreground">正在通过 npm 下载并校验，请保持网络连接。</p></div>
-						</div>
-					) : null}
-					<DialogFooter>
-						<Button type="button" variant="ghost" disabled={busy === "install-cli"} onClick={() => setInstallPrompt(null)}>暂不安装</Button>
-						<Button type="button" disabled={busy === "install-cli"} onClick={() => void installConnectionDependency()}>
-							{busy === "install-cli" ? <LoaderIcon className="size-3.5 animate-spin" /> : null}
-							{busy === "install-cli" ? "正在安装" : installPrompt?.action.confirmation?.confirmLabel ?? "开始安装"}
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<ConfirmDialog
+				open={installPrompt !== null}
+				onOpenChange={(open) => { if (!open) setInstallPrompt(null); }}
+				title={installPrompt?.action.confirmation?.title ?? "安装飞书 CLI？"}
+				description={installPrompt?.action.confirmation?.description ?? installPrompt?.action.description}
+				cancelLabel="暂不安装"
+				disabled={busy === "install-cli"}
+				confirmLabel={<>{busy === "install-cli" ? <LoaderIcon className="size-3.5 animate-spin" /> : null}{busy === "install-cli" ? "正在安装" : installPrompt?.action.confirmation?.confirmLabel ?? "开始安装"}</>}
+				onConfirm={() => void installConnectionDependency()}
+			>
+				{busy === "install-cli" ? (
+					<div className="flex items-center gap-3 rounded-xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm">
+						<LoaderIcon className="size-4 shrink-0 animate-spin text-primary" />
+						<div><div className="font-medium">正在安装飞书官方 CLI…</div><p className="mt-0.5 text-xs text-muted-foreground">正在通过 npm 下载并校验，请保持网络连接。</p></div>
+					</div>
+				) : null}
+			</ConfirmDialog>
 
-			<Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
-				<DialogContent>
-					<DialogHeader>
-						<DialogTitle>删除绑定</DialogTitle>
-						<DialogDescription>
-							确定删除「{agent.name}」对「{manifest?.displayName ?? binding.extensionId}」的绑定吗？安装包本身保留，该绑定提供的工具将立即撤权。
-						</DialogDescription>
-					</DialogHeader>
-					<DialogFooter>
-						<Button type="button" variant="ghost" onClick={() => setConfirmDelete(false)}>
-							取消
-						</Button>
-						<Button
-							type="button"
-							variant="destructive"
-							disabled={busy !== null}
-							onClick={() =>
-								void run("delete", () => deleteAgentBinding(agent.name, binding.id, deleteRevision)).then((result) => {
-									if (result) setConfirmDelete(false);
-								})
-							}
-						>
-							删除
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
+			<ConfirmDialog
+				open={confirmDelete}
+				onOpenChange={setConfirmDelete}
+				title="删除绑定"
+				description={`确定删除「${agent.name}」对「${manifest?.displayName ?? binding.extensionId}」的绑定吗？安装包本身保留，该绑定提供的工具将立即撤权。`}
+				confirmLabel="删除"
+				confirmVariant="destructive"
+				confirmDisabled={busy !== null}
+				onConfirm={() =>
+					void run("delete", () => deleteAgentBinding(agent.name, binding.id, deleteRevision)).then((result) => {
+						if (result) setConfirmDelete(false);
+					})
+				}
+			/>
 		</div>
 	);
 }

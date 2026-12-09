@@ -3,8 +3,9 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpRightIcon, BookOpenIcon, BrainCircuitIcon, CalendarDaysIcon, ChevronDownIcon, ClockIcon, FolderGit2Icon, GitBranchIcon, Layers3Icon, PaperclipIcon, SendIcon, SparklesIcon, XIcon } from "lucide-react";
+import { ArrowUpRightIcon, BookOpenIcon, CalendarDaysIcon, ChevronDownIcon, ClockIcon, FolderGit2Icon, GitBranchIcon, Layers3Icon, PaperclipIcon, SendIcon, SparklesIcon, XIcon } from "lucide-react";
 import { ChatPane } from "@/components/chat/chat-pane";
+import { WorkbenchModelPicker, WorkbenchThinkingPicker, useDropdownTriggerBlur } from "@/components/chat/model-pickers";
 import { NavRail } from "@/components/chat/nav-rail";
 import { QueryRouteObserver } from "@/components/chat/query-route-observer";
 import { KnowledgePickerMenu } from "@/components/chat/knowledge-picker-menu";
@@ -12,7 +13,6 @@ import { DesktopTitlebar } from "@/components/desktop-titlebar";
 import { SectionSidebarToggle } from "@/components/section-topbar";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ManagerWorkSubmissionError, createManagerWork, getKnowledgeSelection, getManagerSessionLocation, getRoom, getViewerIdentity, listKnowledgeBindings, listRooms, listSessionCommands, setActiveRoomSession, switchRoomWorkspace, updateKnowledgeSelection, type KnowledgeBindingSummary, type KnowledgeSelectionSummary, type SessionSlashCommand } from "@/lib/api";
-import { useModelCatalog } from "@/lib/model-catalog";
 import { LatestSerialQueue } from "@/lib/latest-serial-queue";
 import { clearManagerWorkDraft, loadManagerWorkDraft, managerWorkStorage, managerWorkSubmissionDecision, pendingManagerWorkMatches, saveManagerWorkDraft, type ManagerWorkPendingSubmission } from "@/lib/manager-work-draft";
 import { clearPendingManagerWorkAttachments, clearSubmittedManagerWorkAttachments, encodeManagerWorkAttachment, fingerprintManagerWorkAttachments, loadManagerWorkAttachments, loadPendingManagerWorkAttachments, sameManagerWorkAttachments, saveManagerWorkAttachments, savePendingManagerWorkAttachments, validateManagerWorkAttachments } from "@/lib/manager-work-attachments";
@@ -24,54 +24,12 @@ function contextKeyForRoom(room: RoomSummary | null): string {
 	return JSON.stringify([room?.id, room?.workspace?.id ?? null, room?.cwdSnapshot]);
 }
 
-/**
- * Radix 的下拉关闭时会把焦点还给 trigger，鼠标点完走开之后触发器仍挂着焦点环，
- * 看着像"还选着"。这里区分指针与键盘：指针关闭后主动 blur，键盘关闭保留焦点（无障碍要求）。
- */
-function useDropdownTriggerBlur() {
-	const triggerRef = useRef<HTMLButtonElement>(null);
-	const interactionRef = useRef<"pointer" | "keyboard" | null>(null);
-	return {
-		triggerRef,
-		triggerInteractionProps: {
-			onPointerDown: () => { interactionRef.current = "pointer" as const; },
-			onKeyDown: () => { interactionRef.current = "keyboard" as const; },
-		},
-		onCloseAutoFocus: (event: Event) => {
-			if (interactionRef.current === "pointer") {
-				event.preventDefault();
-				triggerRef.current?.blur();
-			}
-			interactionRef.current = null;
-		},
-	};
-}
-
 const QUICK_STARTS = [
 	{ label: "安排今天", icon: CalendarDaysIcon, prompt: "请根据我接下来提供的日程和待办，帮我安排今天：" },
 	{ label: "整理研究笔记", icon: BookOpenIcon, prompt: "请整理我接下来提供的研究笔记，提炼结论与待验证问题：" },
 	{ label: "推进项目", icon: GitBranchIcon, prompt: "请帮我推进当前项目，先确认目标、约束和下一步：" },
 	{ label: "生成周复盘", icon: ClockIcon, prompt: "请根据我接下来提供的本周工作记录，生成周复盘：" },
 ] as const;
-
-function NewWorkModelPicker({ value, disabled, onChange }: { value: string; disabled: boolean; onChange: (modelRef: string) => void }) {
-	const { models, modelsError, reload } = useModelCatalog();
-	const selectedName = value ? models?.find((model) => model.id === value)?.name : undefined;
-	const label = !value ? "默认模型" : selectedName ?? (models === null ? "正在读取模型…" : value);
-	const { triggerRef, triggerInteractionProps, onCloseAutoFocus } = useDropdownTriggerBlur();
-	return <DropdownMenu onOpenChange={(open) => { if (open && modelsError) reload(); }}><DropdownMenuTrigger asChild><button ref={triggerRef} {...triggerInteractionProps} type="button" className="m1-workbench-model" disabled={disabled} aria-label={`首发模型：${label}`}><span>{label}</span><ChevronDownIcon size={13} /></button></DropdownMenuTrigger><DropdownMenuContent align="end" className="m1-workbench-model-menu" onCloseAutoFocus={onCloseAutoFocus}><DropdownMenuItem onSelect={() => onChange("")}>默认模型</DropdownMenuItem>{models === null ? <DropdownMenuItem disabled>正在读取模型…</DropdownMenuItem> : modelsError ? <DropdownMenuItem disabled>模型列表不可用，重新打开重试</DropdownMenuItem> : models.map((model) => <DropdownMenuItem key={model.id} onSelect={() => onChange(model.id)}><span className="m1-workbench-model-item"><strong>{model.name}</strong><small>{model.id}</small></span></DropdownMenuItem>)}</DropdownMenuContent></DropdownMenu>;
-}
-
-/** 新工作思考强度（§10.6）：只作用于将要创建的 Session，非推理模型不显示。档位与其它选择器同源。 */
-function NewWorkThinkingPicker({ modelRef, value, disabled, onChange }: { modelRef: string; value: string; disabled: boolean; onChange: (level: string) => void }) {
-	const { find, levelsFor, gradedFor } = useModelCatalog();
-	const { triggerRef, triggerInteractionProps, onCloseAutoFocus } = useDropdownTriggerBlur();
-	const currentModel = find(modelRef);
-	if (currentModel && currentModel.reasoning === false) return null;
-	const levels = levelsFor(modelRef);
-	const graded = gradedFor(modelRef);
-	return <DropdownMenu><DropdownMenuTrigger asChild><button ref={triggerRef} {...triggerInteractionProps} type="button" className="m1-workbench-thinking" disabled={disabled} aria-label={`思考强度：${value || "跟随默认"}`} title={`思考强度（仅本次新工作）：${value || "跟随默认"}。档位为 pi 原生枚举，各 provider 的实际强度语义以服务商文档为准。${graded ? "" : "该模型只支持思考开/关，档位不改变实际推理量。"}`}><BrainCircuitIcon size={14} /><span>{value || "默认强度"}</span><ChevronDownIcon size={13} /></button></DropdownMenuTrigger><DropdownMenuContent align="end" className="m1-workbench-thinking-menu" onCloseAutoFocus={onCloseAutoFocus}><DropdownMenuItem onSelect={() => onChange("")}>默认强度</DropdownMenuItem>{levels.map((level) => <DropdownMenuItem key={level} onSelect={() => onChange(level)}><span className="m1-workbench-model-item"><strong>{level}</strong></span></DropdownMenuItem>)}{graded ? null : <div className="thinking-picker-note">该模型只支持思考开/关，各档在链路上无差别。</div>}</DropdownMenuContent></DropdownMenu>;
-}
 
 function NewWorkKnowledgePicker({ bindings, selection, loading, saving, error, disabled, onToggle }: {
 	bindings: KnowledgeBindingSummary[];
@@ -604,8 +562,8 @@ export default function WorkbenchPage() {
 									{visibleSendError || visibleDraftIdentityError ? <span role="alert">{visibleSendError ?? `无法加载草稿身份：${visibleDraftIdentityError}`}</span> : null}
 								</div>
 								<div className="m1-workbench-runtime">
-									<NewWorkModelPicker value={draftReady ? modelRef : ""} disabled={!manager || !draftReady || sending || locatingSession} onChange={updateModelRef} />
-									<NewWorkThinkingPicker modelRef={modelRef} value={draftReady ? thinkingLevel : ""} disabled={!manager || !draftReady || sending || locatingSession} onChange={updateThinkingLevel} />
+									<WorkbenchModelPicker value={draftReady ? modelRef : ""} disabled={!manager || !draftReady || sending || locatingSession} onChange={updateModelRef} />
+									<WorkbenchThinkingPicker modelRef={modelRef} value={draftReady ? thinkingLevel : ""} disabled={!manager || !draftReady || sending || locatingSession} onChange={updateThinkingLevel} />
 									<button type="button" className="m1-workbench-send" aria-label={sending ? "发送中…" : "发送并开始"} title={sending ? "发送中…" : "发送并开始（Enter）"} aria-keyshortcuts="Enter" onClick={() => void submitNewWork()} disabled={!manager || !draftReady || !draft.trim() || Boolean(attachmentError) || sending || locatingSession}><SendIcon size={15} /></button>
 								</div>
 							</div>

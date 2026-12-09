@@ -1,10 +1,15 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { sendDomainError } from "../platform/domain-error.js";
 import { ContactsError, ContactsProjection } from "../knowledge/contacts.js";
 import { localViewerIdentity } from "./identity.js";
 import { listContactAvatarOptions, readContactAvatarOption } from "../contact-avatar-defaults.js";
 function fail(reply: FastifyReply, error: unknown) {
- const code = error instanceof Error && "code" in error ? String(error.code) : "context_unavailable";
- return reply.code(code === "not_found" ? 404 : ["invalid_input", "invalid_path"].includes(code) ? 400 : code === "too_large" ? 413 : ["revision_conflict", "baseline_conflict"].includes(code) ? 409 : 503).send({ code, error: error instanceof Error ? error.message : "通讯录读取失败" });
+ return sendDomainError(reply, error, {
+  statusForCode: (code) => code === "not_found" ? 404 : ["invalid_input", "invalid_path"].includes(code) ? 400 : code === "too_large" ? 413 : ["revision_conflict", "baseline_conflict"].includes(code) ? 409 : 503,
+  fallbackStatus: 503,
+  fallbackCode: "context_unavailable",
+  fallbackMessage: error instanceof Error ? error.message : "通讯录读取失败",
+ });
 }
 function revision(value?: string) { if (value === undefined) return undefined; const n = Number(value); if (!/^\d+$/.test(value) || !Number.isSafeInteger(n)) throw new ContactsError("invalid_input", "资料版本无效"); return n; }
 export function registerContactsRoutes(app: FastifyInstance, projection: ContactsProjection) {

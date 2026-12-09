@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { SerialQueue, writeAtomicJson } from "../store/atomic-json.js";
 import type { TSchema } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { requiresReadOnlyEnforcement, type WorkspaceExecutionCoordinator, type WorkspaceExecutionScope, type WorkspaceChangeSet } from "../agent-runtime/workspace-execution.js";
@@ -54,7 +55,7 @@ async function canonicalToolPath(cwd: string, requested: string): Promise<string
 /** Host evidence, separate from model claims. One write lease per tool, never
  * across delegation waits. Isolated WorkItems retain their private checkout. */
 export class NativeToolExecution {
-	private ledgerQueue: Promise<unknown> = Promise.resolve();
+	private readonly ledgerQueue = new SerialQueue();
 	private readonly workspaceQueues = new Map<string, Promise<unknown>>();
 	private readonly file: string;
 	constructor(
@@ -75,15 +76,11 @@ export class NativeToolExecution {
 		}
 	}
 	private save(records: NativeExecution[]): Promise<void> {
-		const run = this.ledgerQueue.then(async () => {
+		return this.ledgerQueue.run(async () => {
 			const current = new Map((await this.load()).map((entry) => [entry.id, entry]));
 			for (const record of records) current.set(record.id, structuredClone(record));
-			const temporary = `${this.file}.${randomUUID()}.tmp`;
-			await writeFile(temporary, JSON.stringify({ version: 1, executions: [...current.values()] }, null, 2) + "\n");
-			await rename(temporary, this.file);
+			await writeAtomicJson(this.file, { version: 1, executions: [...current.values()] }, { pretty: true, fsync: false, dirSync: false, exclusive: false });
 		});
-		this.ledgerQueue = run.catch(() => undefined);
-		return run;
 	}
 
 	async init(): Promise<void> {

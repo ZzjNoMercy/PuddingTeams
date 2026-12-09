@@ -1,17 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import path from "node:path";
+import { DomainError } from "../../platform/domain-error.js";
+import { runSqliteTx, SqliteStore } from "../../platform/sqlite-store.js";
 import type { PublicationBatch, PublishOperation } from "../contracts.js";
 
 export type PublishOperationState = "queued" | "running" | "published" | "partial" | "conflict" | "unknown";
 export type PublishFileStatus = "pending" | "applied" | "failed" | "conflict" | "uncertain" | "rejected" | "rolled_back";
 
-export class PublishJournalError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found" | "conflict", message: string) {
-		super(message);
-	}
-}
+export class PublishJournalError extends DomainError<"invalid_input" | "not_found" | "conflict"> {}
 
 /** 单步回执：每步落盘成功后才允许进行下一步（P09 对账的事实源）。 */
 export interface PublishReceipt {
@@ -89,10 +86,20 @@ export function toPublishOperation(record: StoredPublishOperation): PublishOpera
  * 与 compile-jobs/review-store 同款：内置 SQLite、BEGIN IMMEDIATE 事务为权威边界。
  */
 export class PublishJournal {
-	private readonly file: string;
+	private readonly sqlite: SqliteStore;
 
-	constructor(private readonly stateDir: string, private readonly now: () => number = Date.now) {
-		this.file = path.join(stateDir, "operations.sqlite");
+	constructor(stateDir: string, private readonly now: () => number = Date.now) {
+		this.sqlite = new SqliteStore(path.join(stateDir, "operations.sqlite"), {
+			schema: `CREATE TABLE IF NOT EXISTS publish_operations (
+				id TEXT PRIMARY KEY,
+				batch_id TEXT NOT NULL,
+				binding_id TEXT NOT NULL,
+				owner_id TEXT NOT NULL,
+				idempotency_key TEXT NOT NULL UNIQUE,
+				state TEXT NOT NULL,
+				record_json TEXT NOT NULL
+			)`,
+		});
 	}
 
 	/** Frozen candidates are not external edits while an uncommitted platform effect remains. */
@@ -111,36 +118,12 @@ export class PublishJournal {
 		return protectedHashes;
 	}
 
-	private async withDatabase<T>(action: (db: DatabaseSync) => T): Promise<T> {
-		await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-		const db = new DatabaseSync(this.file);
-		try {
-			db.exec("PRAGMA busy_timeout = 5000");
-			db.exec(`CREATE TABLE IF NOT EXISTS publish_operations (
-				id TEXT PRIMARY KEY,
-				batch_id TEXT NOT NULL,
-				binding_id TEXT NOT NULL,
-				owner_id TEXT NOT NULL,
-				idempotency_key TEXT NOT NULL UNIQUE,
-				state TEXT NOT NULL,
-				record_json TEXT NOT NULL
-			)`);
-			return action(db);
-		} finally {
-			db.close();
-		}
+	private withDatabase<T>(action: (db: DatabaseSync) => T): Promise<T> {
+		return this.sqlite.run(action);
 	}
 
 	private transaction<T>(db: DatabaseSync, action: () => T): T {
-		db.exec("BEGIN IMMEDIATE");
-		try {
-			const value = action();
-			db.exec("COMMIT");
-			return value;
-		} catch (error) {
-			db.exec("ROLLBACK");
-			throw error;
-		}
+		return runSqliteTx(db, action);
 	}
 
 	private parse(row: StoredOperationRow): StoredPublishOperation {
@@ -222,11 +205,6 @@ export class PublishJournal {
 			(db.prepare("SELECT record_json FROM publish_operations").all() as unknown as StoredOperationRow[])
 				.map((row) => this.parse(row))
 				.sort((a, b) => b.createdAt.localeCompare(a.createdAt))));
-	}
-
-	/** 启动对账扫描面：崩溃/中断只会留下 queued / running / unknown 的操作。 */
-	async listInterrupted(): Promise<StoredPublishOperation[]> {
-		return (await this.list()).filter((record) => record.state === "queued" || record.state === "running" || record.state === "unknown");
 	}
 
 	async setRunning(id: string): Promise<StoredPublishOperation> {

@@ -1,7 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { JsonlLineParser } from "./jsonl-lines.js";
 
 /** Cap on accumulated worker stdout so a runaway process can't OOM the server. */
 export const MAX_STDOUT = 2 * 1024 * 1024;
@@ -39,22 +37,6 @@ export interface SpawnOptions {
 	/** First-event deadline: reject when no data arrives within startupMs. */
 	startupMs?: number;
 	onStdout?: (chunk: string) => void;
-	/** OS-enforced boundary for a host-issued protected CompileJob. */
-	protectedProcess?: {
-		commandPath: string;
-		commandSha256: string;
-		sandboxProfilePath: string;
-		sandboxProfileSha256: string;
-	};
-}
-
-async function assertPinnedFile(file: string, expectedSha256: string): Promise<Buffer> {
-	if (!isAbsolute(file) || !/^[a-f0-9]{64}$/.test(expectedSha256)) throw new Error("protected process identity is invalid");
-	if (await realpath(file) !== file) throw new Error("protected process path must be canonical");
-	const bytes = await readFile(file);
-	const actual = createHash("sha256").update(bytes).digest("hex");
-	if (actual !== expectedSha256) throw new Error("protected process identity changed");
-	return bytes;
 }
 
 /**
@@ -77,20 +59,7 @@ export async function spawnWorker(opts: SpawnOptions): Promise<SpawnResult> {
 		startupMs = 30_000,
 		onStdout,
 	} = opts;
-	let launchCommand = command;
-	let launchArgs = args;
-	if (opts.protectedProcess) {
-		if (command !== opts.protectedProcess.commandPath) throw new Error("protected compile command mismatch");
-		await assertPinnedFile(command, opts.protectedProcess.commandSha256);
-		const profile = (await assertPinnedFile(opts.protectedProcess.sandboxProfilePath, opts.protectedProcess.sandboxProfileSha256)).toString("utf8");
-		if (!/\(deny\s+default\)/.test(profile) || /\(allow\s+default\)/.test(profile)) {
-			throw new Error("protected compile requires a deny-default sandbox profile");
-		}
-		if (process.platform !== "darwin") throw new Error("protected compile requires a supported OS sandbox");
-		launchCommand = "/usr/bin/sandbox-exec";
-		launchArgs = ["-f", opts.protectedProcess.sandboxProfilePath, command, ...args];
-	}
-	const proc = spawn(launchCommand, launchArgs, { cwd, shell: false, stdio: ["pipe", "pipe", "pipe"], env });
+	const proc = spawn(command, args, { cwd, shell: false, stdio: ["pipe", "pipe", "pipe"], env });
 
 	if (stdinJson !== undefined) {
 		proc.stdin.write(JSON.stringify(stdinJson));
@@ -112,7 +81,7 @@ export async function spawnWorker(opts: SpawnOptions): Promise<SpawnResult> {
 	let startupTimer: NodeJS.Timeout | undefined;
 
 	const lines: unknown[] = [];
-	let lineBuf = "";
+	const parser = jsonl ? new JsonlLineParser(MAX_LINE) : undefined;
 
 	const onChunk = (chunk: string) => {
 		if (outputLimitExceeded) return;
@@ -128,22 +97,10 @@ export async function spawnWorker(opts: SpawnOptions): Promise<SpawnResult> {
 			firstChunkAt = Date.now();
 			if (startupTimer) clearTimeout(startupTimer);
 		}
-		if (jsonl) {
-			lineBuf += chunk;
-			let nl: number;
-			while ((nl = lineBuf.indexOf("\n")) >= 0) {
-				const raw = lineBuf.slice(0, nl);
-				lineBuf = lineBuf.slice(nl + 1);
-				if (raw.length > MAX_LINE) continue;
-				const trimmed = raw.trim();
-				if (!trimmed) continue;
-				try {
-					const parsed = JSON.parse(trimmed);
-					lines.push(parsed);
-					opts.onJsonLine?.(parsed);
-				} catch {
-					// 非 JSON 行是诊断输出，忽略（stderr 才是诊断通道）。
-				}
+		if (parser) {
+			for (const parsed of parser.push(chunk)) {
+				lines.push(parsed);
+				opts.onJsonLine?.(parsed);
 			}
 		}
 	};
@@ -201,12 +158,11 @@ export async function spawnWorker(opts: SpawnOptions): Promise<SpawnResult> {
 	if (startupTimer) clearTimeout(startupTimer);
 	signal?.removeEventListener("abort", onAbort);
 
-	// Flush the tailing half-line buffer in JSONL mode.
-	if (jsonl && lineBuf.trim()) {
-		try {
-			lines.push(JSON.parse(lineBuf.trim()));
-		} catch {
-			// ignore
+	// Flush the tailing half-line buffer in JSONL mode unless stdout overflowed.
+	if (parser && !outputLimitExceeded) {
+		for (const parsed of parser.flush()) {
+			lines.push(parsed);
+			opts.onJsonLine?.(parsed);
 		}
 	}
 

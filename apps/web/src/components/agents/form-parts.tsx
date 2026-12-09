@@ -11,9 +11,6 @@ import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuItem,
-	DropdownMenuSub,
-	DropdownMenuSubContent,
-	DropdownMenuSubTrigger,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -21,15 +18,15 @@ import {
 	deleteAgentSecret,
 	getAgentSecrets,
 	listAgentConnectorConfigOptions,
-	listModels,
 	setAgentSecrets,
 	uploadAgentAvatar,
 } from "@/lib/api";
 import { agentAvatarChanged } from "@/lib/avatars";
 import { isIMEComposing } from "@/lib/ime";
 import { useModelCatalog } from "@/lib/model-catalog";
+import { ProviderModelSubmenus } from "@/components/chat/model-pickers";
 import { ManagerAvatar, WorkerAvatar } from "@/components/chat/worker-avatar";
-import { agentDisplayName, type AgentConfig, type AffectedSessions, type DriverConfigOption, type ModelSummary, type SecretSchemaItem } from "@/lib/types";
+import { agentDisplayName, type AgentConfig, type AffectedSessions, type DriverConfigOption, type SecretSchemaItem } from "@/lib/types";
 
 /**
  * 共享表单件（§10.1）：
@@ -186,32 +183,10 @@ export function ModelSelectField({
 	description?: string;
 	onSelect: (next: string | undefined) => void;
 }) {
-	const [models, setModels] = useState<ModelSummary[] | null>(null);
-	useEffect(() => {
-		let cancelled = false;
-		listModels()
-			.then((list) => {
-				if (!cancelled) setModels(list);
-			})
-			.catch((err: unknown) => {
-				if (!cancelled) {
-					setModels([]);
-					toast.error(err instanceof Error ? err.message : String(err));
-				}
-			});
-		return () => {
-			cancelled = true;
-		};
-	}, []);
+	const { models } = useModelCatalog();
 	const value = typeof current === "string" && current ? current : undefined;
 	const known = models?.some((m) => m.id === value) ?? false;
 	const selected = models?.find((m) => m.id === value);
-	const byProvider = new Map<string, ModelSummary[]>();
-	for (const model of models ?? []) {
-		const group = byProvider.get(model.provider) ?? [];
-		group.push(model);
-		byProvider.set(model.provider, group);
-	}
 	return (
 		<label className="agent-config-field">
 			<span>
@@ -247,22 +222,7 @@ export function ModelSelectField({
 							<CheckIcon className="model-picker-check size-4" />
 						</DropdownMenuItem>
 					) : null}
-					{[...byProvider.entries()].map(([provider, providerModels]) => (
-						<DropdownMenuSub key={provider}>
-							<DropdownMenuSubTrigger className="model-picker-provider-item">
-								<span className="min-w-0 flex-1 truncate">{provider}</span>
-								{providerModels.some((model) => model.id === value) ? <span className="model-picker-provider-active" aria-label="当前 Provider" /> : null}
-							</DropdownMenuSubTrigger>
-							<DropdownMenuSubContent className="model-picker-submenu" sideOffset={8}>
-								{providerModels.map((model) => (
-									<DropdownMenuItem key={model.id} className="model-picker-item" onSelect={() => onSelect(model.id)}>
-										<span className="min-w-0 flex-1 truncate">{model.name}</span>
-										{model.id === value ? <CheckIcon className="model-picker-check size-4" /> : null}
-									</DropdownMenuItem>
-								))}
-							</DropdownMenuSubContent>
-						</DropdownMenuSub>
-					))}
+					<ProviderModelSubmenus models={models ?? []} value={value} onSelect={onSelect} />
 				</DropdownMenuContent>
 			</DropdownMenu>
 		</label>

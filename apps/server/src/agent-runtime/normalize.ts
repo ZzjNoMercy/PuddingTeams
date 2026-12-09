@@ -3,7 +3,6 @@ import type {
 	ArtifactRef,
 	CompletedResult,
 	DriverCapabilities,
-	FailedResult,
 	NeedsInputResult,
 } from "./types.js";
 

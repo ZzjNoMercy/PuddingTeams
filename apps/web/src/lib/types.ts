@@ -201,32 +201,6 @@ export interface PiCustomMessage {
 
 export type PiMessage = PiUserMessage | PiAssistantMessage | PiToolResultMessage | PiCustomMessage;
 
-export type PiEvent =
-	| { type: "session_ready"; sessionId: string }
-	| { type: "error"; message: string }
-	| { type: "agent_start" }
-	| { type: "turn_start" }
-	| { type: "turn_end"; message: PiAssistantMessage; toolResults: PiToolResultMessage[] }
-	| { type: "message_start"; message: PiMessage }
-	| { type: "message_update"; message: PiAssistantMessage; assistantMessageEvent: unknown }
-	| { type: "message_end"; message: PiMessage }
-	| {
-			type: "tool_execution_start";
-			toolCallId: string;
-			toolName: string;
-			args: unknown;
-	  }
-	| {
-			type: "tool_execution_end";
-			toolCallId: string;
-			toolName: string;
-			result: unknown;
-			isError: boolean;
-	  }
-	| { type: "agent_end"; messages: PiMessage[]; willRetry: boolean }
-	| { type: "agent_settled" }
-	| { type: string; [key: string]: unknown };
-
 // ---- chat model ----
 
 export type ToolCallStatus = "pending" | "running" | "done" | "error" | "interrupted";
@@ -1082,7 +1056,15 @@ export interface RoomSummary {
 	/** group：当前 RoomSession 与索引。 */
 	activeRoomSessionId?: string;
 	roomSessionIds?: string[];
-	roomSessions?: Array<{ roomSessionId: string; name: string; active: boolean; managerParticipantSessionId?: string }>;
+	roomSessions?: Array<{
+		roomSessionId: string;
+		name: string;
+		active: boolean;
+		managerParticipantSessionId?: string;
+		participantCount?: number;
+		hasUnreadActivity?: boolean;
+		lastMessagePreview?: string;
+	}>;
 	/** Solo only: pinned singleton, never deletable. */
 	pinned: boolean;
 	/** User-edited window system prompt ('' = default relay guidance). */
@@ -1183,6 +1165,22 @@ export interface RoomAttachmentView {
 	kind: "file" | "image";
 }
 
+export interface RoomEventToolSummary {
+	totalCalls: number;
+	byCategory: Record<"command" | "read" | "write" | "search" | "other", number>;
+}
+
+export type RoomEventProcessRef =
+	| { kind: "agent_session"; agentSessionId: string; fromEntryId?: string; toEntryId?: string }
+	| { kind: "delegation_timeline"; delegationId: string };
+
+export interface RoomEventTurnMeta {
+	participantTurnId: string;
+	durationMs?: number;
+	toolSummary?: RoomEventToolSummary;
+	processRef?: RoomEventProcessRef;
+}
+
 export interface RoomEventView {
 	id: string;
 	roomSessionId: string;
@@ -1195,6 +1193,7 @@ export interface RoomEventView {
 	artifactRefs?: Array<{ name: string; path: string; kind?: string }>;
 	sourceParticipantTurnId?: string;
 	replyToEventId?: string;
+	turnMeta?: RoomEventTurnMeta;
 	createdAt: string;
 }
 
@@ -1205,6 +1204,61 @@ export interface RoomPublicTurn {
 	status: "admitted" | "running" | "waiting_input" | "reconciling" | "unknown" | "interrupted_unknown" | "completed" | "failed" | "cancelled";
 	publicProjectionState: "pending" | "projected" | "not_applicable";
 	finalContent?: string;
+	terminalReason?: string;
+	durationMs?: number;
+	toolSummary?: RoomEventToolSummary;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface RoomParticipantStream {
+	turnId: string;
+	agentId: string;
+	agentSessionId: string;
+	replyToEventId: string;
+	phase: "starting" | "running" | "tool" | "streaming" | "waiting_input" | "finalizing";
+	text: string;
+	activeTool?: string;
+	toolSummary: RoomEventToolSummary;
+	startedAt: string;
+	updatedAt: string;
+}
+
+export interface RoomExecutionProjectionInteraction {
+	id: string;
+	delegationId: string;
+	source: "worker" | "platform_policy";
+	kind: "permission" | "question" | "confirmation";
+	status: "pending" | "responding" | "approved" | "rejected" | "expired" | "failed";
+	revision: number;
+	requests: Array<{
+		requestId: string;
+		prompt: string;
+		permissionType?: string;
+		toolName?: string;
+		command?: string;
+		path?: string;
+		paths?: string[];
+		risk?: string;
+		reason?: string;
+		options?: string[];
+	}>;
+	expiresAt?: string;
+}
+
+export interface RoomExecutionProjection {
+	projectionId: string;
+	roomSessionId: string;
+	participantTurnId?: string;
+	sourceRoomEventId?: string;
+	kind: "delegation" | "interaction" | "goal";
+	status: string;
+	summary: string;
+	workerId?: string;
+	delegationId?: string;
+	interactionId?: string;
+	interaction?: RoomExecutionProjectionInteraction;
+	processRef?: { kind: "agent_session" | "delegation_timeline"; id: string };
 	createdAt: string;
 	updatedAt: string;
 }
@@ -1215,14 +1269,18 @@ export interface RoomTimelineSnapshot {
 	events: RoomEventView[];
 	turns: RoomPublicTurn[];
 	activeTurn?: RoomPublicTurn;
+	activeTurns?: RoomPublicTurn[];
+	liveStreams?: RoomParticipantStream[];
+	executionProjections?: RoomExecutionProjection[];
 	participants: Array<{ agentId: string; agentSessionId: string; role: "manager" | "worker"; state: string; nativePi: boolean }>;
 	managerParticipantSessionId: string | null;
 	lastEventSeq: number;
-	queuedInputs: Array<{ operationId: string; sourceRoomEventId: string; delivery: "normal" | "followUp"; persistence: "pending" | "durable" }>;
+	queuedInputs: Array<{ operationId: string; turnId?: string; sourceRoomEventId: string; delivery: "normal" | "followUp"; persistence: "pending" | "durable" }>;
 	capabilities: {
 		canSend: boolean;
 		canStop: boolean;
 		busyInputModes: string[];
+		busyAgentIds?: string[];
 		allowedMentions: string[];
 		activeParticipantTurnId?: string;
 		recoveryRequired: boolean;

@@ -1,16 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { lstat, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
+import { DomainError } from "../platform/domain-error.js";
 import type { KnowledgeBindingRegistry } from "./bindings.js";
 import type { KnowledgeAcceptanceStore } from "./acceptance.js";
 import { hashBufferSha256, MAX_HASH_BYTES } from "./hashing.js";
-import { withKnowledgeMutation } from "./mutation-lock.js";
+import { withKnowledgeMutation } from "./contracts.js";
 import { readNoteBytes, resolveNoteAbsolutePath, type KnowledgeObservationService } from "./observation.js";
 import { persistKnowledgeImage, type KnowledgeImageAsset } from "./assets.js";
 
-export class NoteWriteError extends Error {
-	constructor(readonly code: "invalid_input" | "baseline_conflict" | "too_large", message: string) { super(message); }
-}
+export class NoteWriteError extends DomainError<"invalid_input" | "baseline_conflict" | "too_large"> {}
 
 /** Human edits change the registered Markdown file directly; never create an Agent candidate. */
 export async function writeKnowledgeNote(registry: KnowledgeBindingRegistry, observation: KnowledgeObservationService, acceptance: KnowledgeAcceptanceStore,

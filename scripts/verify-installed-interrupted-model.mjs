@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { closeServer, createInstalledHarness, listenServer, waitUntil } from './lib/installed-harness.mjs';
 
-const cli = process.argv[2];
-if (!cli || !path.isAbsolute(cli)) throw new Error('Usage: node scripts/verify-installed-interrupted-model.mjs /absolute/path/to/puddingteams');
-const run = promisify(execFile);
-const home = await mkdtemp('/private/tmp/puddingteams-interrupted-model-');
-const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home, PUDDINGTEAMS_HOME: home, PI_CODING_AGENT_DIR: path.join(home, 'agent-dir'), PI_OFFLINE: '1' };
+const { cli, home, ok, start, stop, markStopped } = await createInstalledHarness({
+  prefix: 'puddingteams-interrupted-model-',
+  usage: 'node scripts/verify-installed-interrupted-model.mjs /absolute/path/to/puddingteams',
+  pathOverride: '/opt/homebrew/bin:/usr/bin:/bin',
+});
 const sockets = new Set();
 let modelRequests = 0;
 let phase = 'initial';
@@ -35,25 +33,12 @@ const model = createHttpServer(async (req, res) => {
   }
 });
 model.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-await new Promise((resolve, reject) => { model.once('error', reject); model.listen(0, '127.0.0.1', resolve); });
-const modelPort = model.address().port;
-const reserve = createTcpServer();
-await new Promise((resolve, reject) => { reserve.once('error', reject); reserve.listen(0, '127.0.0.1', resolve); });
-const port = reserve.address().port;
-await new Promise((resolve) => reserve.close(resolve));
-const base = `http://127.0.0.1:${port}`;
-const request = async (method, route, body, headers = {}) => {
-  const response = await fetch(base + route, { method, headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-};
-const ok = async (method, route, body, headers) => { const result = await request(method, route, body, headers); assert.equal(result.status, 200, JSON.stringify(result.body)); return result.body; };
-const waitFor = async (fn, label) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { const value = await fn(); if (value) return value; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(`timeout waiting for ${label}`); };
+const modelPort = await listenServer(model);
+const waitFor = (fn, label) => waitUntil(fn, { timeoutMs: 15_000, message: `timeout waiting for ${label}` });
 const key = 'ordinary-running-crash-0001';
 const content = '模型请求已开始后中断';
-let started = false;
 try {
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   const catalog = await ok('GET', '/api/providers/custom');
   await ok('PUT', '/api/providers/custom/fixture', { expectedRevision: catalog.revision, name: 'Local Fixture', baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: 'openai-completions', models: [{ id: 'fixture-model' }] });
   await ok('POST', '/api/providers/fixture/key', { apiKey: 'fixture-only' });
@@ -69,12 +54,11 @@ try {
   assert.equal(live.running, true);
   const pid = JSON.parse(await readFile(path.join(home, 'run', 'server.pid'), 'utf8')).pid;
   process.kill(pid, 'SIGKILL');
-  started = false;
+  markStopped();
   await new Promise((resolve) => setTimeout(resolve, 200));
   const requestsBeforeRestart = modelRequests;
   phase = 'restart';
-  await run(cli, ['start', '--port', String(port)], { env, timeout: 30_000 });
-  started = true;
+  await start();
   phase = 'cold_read';
   const cold = await ok('GET', `/api/sessions/${sessionId}/messages`);
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -91,7 +75,7 @@ try {
   assert.equal(modelCalls.filter(call => call.kind === 'main').length, 1);
   console.log(JSON.stringify({ home, cli, sessionId, modelRequests, modelCalls, liveRunning: live.running, coldRunning: cold.running, coldUnansweredUserMessage: cold.unansweredUserMessage, coldUsers: users.length, coldAssistants: assistants.length, replayAccepted: replay.accepted, coldCustomTypes: cold.messages.filter((message) => message.customType).map((message) => message.customType) }, null, 2));
 } finally {
-  if (started) await run(cli, ['stop'], { env, timeout: 20_000 }).catch(() => undefined);
+  await stop();
   for (const socket of sockets) socket.destroy();
-  await new Promise((resolve) => model.close(resolve));
+  await closeServer(model);
 }

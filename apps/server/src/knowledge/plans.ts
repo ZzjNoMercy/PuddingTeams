@@ -1,23 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { KnowledgeBinding } from "./contracts.js";
+import { DomainError } from "../platform/domain-error.js";
+import { isControlDocument, type KnowledgeBinding } from "./contracts.js";
+import type { KnowledgeAcceptanceStore } from "./acceptance.js";
 import type { KnowledgeBindingRegistry } from "./bindings.js";
+import type { KnowledgeObjectStore } from "./objects.js";
 import { hashBufferSha256 } from "./hashing.js";
 import { probeKnowledgeRoot } from "./probe.js";
 import type { KnowledgeProbeRecord } from "./probes.js";
 import { schemaPresetAgents } from "./schema-guidance.js";
 import { copySchemaPreset, hashTeamsSchema, TEAMS_SCHEMA_PRESETS } from "./schema-presets.js";
 
-export class KnowledgePlanError extends Error {
-	constructor(
-		readonly code: "invalid_input" | "not_found" | "overlapping_root" | "root_changed" | "context_unavailable" | "partial",
-		message: string,
-		readonly details?: unknown,
-	) {
-		super(message);
-	}
-}
+export class KnowledgePlanError extends DomainError<"invalid_input" | "not_found" | "overlapping_root" | "root_changed" | "context_unavailable" | "partial"> {}
 
 export interface KnowledgePlanFileItem {
 	relativePath: string;
@@ -325,4 +320,26 @@ export class KnowledgePlanStore {
 		this.cache.set(planId, plan);
 		return plan;
 	}
+}
+
+/** 初始化创建的首页使用同一采纳链路，已有文件绝不自动获得授权。 */
+export async function applyAndAcceptKnowledgePlan(plan: KnowledgePlan, registry: KnowledgeBindingRegistry,
+	deps: { acceptance: KnowledgeAcceptanceStore; objects: KnowledgeObjectStore }) {
+	const { binding, receipts } = await applyKnowledgePlan(plan, registry);
+	const controls = [];
+	for (const receipt of receipts) {
+		if (receipt.status !== "created") continue;
+		const relativePath = path.relative(binding.contentRoot, path.join(plan.canonicalBindingRoot, receipt.relativePath)).split(path.sep).join("/");
+		if (!isControlDocument(relativePath) || !["index.md", "log.md"].includes(path.posix.basename(relativePath))) continue;
+		const planned = plan.filesToCreate.find((item) => item.relativePath === receipt.relativePath)!;
+		const bytes = Buffer.from(planned.content, "utf8");
+		if (hashBufferSha256(bytes) !== planned.contentHash) throw new Error("已审核控制文档的内容指纹不一致");
+		const object = await deps.objects.put(bytes, planned.contentHash);
+		controls.push({ relativePath, contentHash: object.hash, acceptedBy: plan.ownerId });
+	}
+	if (controls.length) {
+		const snapshot = await deps.acceptance.getSnapshot(binding.id);
+		await deps.acceptance.adoptPublished(binding.id, controls, snapshot.acceptanceRevision, { operationId: `plan:${plan.planId}`, channel: "initial" });
+	}
+	return { binding, receipts };
 }

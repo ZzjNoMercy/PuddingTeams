@@ -13,7 +13,6 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from "@/components/ui/dialog";
-import { ScrollArea } from "@/components/ui/scroll-area";
 
 export function DirectoryPickerDialog({
 	open,
@@ -112,7 +111,7 @@ export function DirectoryPickerDialog({
 				</div>
 
 				<div className="overflow-hidden rounded-md border">
-					<ScrollArea className="h-72">
+					<div className="h-72 overflow-y-auto">
 						{loading && !listing ? (
 							<div className="flex h-72 items-center justify-center gap-2 text-sm text-muted-foreground">
 								<LoaderIcon className="size-4 animate-spin" />
@@ -137,7 +136,7 @@ export function DirectoryPickerDialog({
 						) : (
 							<div className="flex h-72 items-center justify-center text-sm text-muted-foreground">这个文件夹中没有子文件夹</div>
 						)}
-					</ScrollArea>
+					</div>
 				</div>
 
 				<DialogFooter>

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { RoomEventStore, type RoomEventDraft } from "./room-event-store.js";
 import { ParticipantTurnStore } from "./participant-turn-store.js";
-import { InMemoryParticipantBindingRegistry } from "./participant-binding-registry.js";
+import { InMemoryParticipantBindingRegistry } from "./in-memory-binding-registry.test-helper.js";
 import { RoomTurnService, RoomTurnServiceError } from "./room-turn-service.js";
 
 const ROOM = "room-1111-2222";

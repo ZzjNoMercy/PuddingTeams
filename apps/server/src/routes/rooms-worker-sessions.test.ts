@@ -136,13 +136,11 @@ test("P2 Worker 与 Manager 共用记录目录时也不能枚举、读取、改�
 		const sharedDirectory = path.join(stack.dir, "sessions");
 		const handle = makeWorkerSession(sharedDirectory, stack.dir);
 		await addDelegation(stack, { windowId: room.id, managerSessionId: manager, sessionHandle: handle });
-		const listed = await stack.app.inject({ method: "GET", url: "/api/sessions" });
-		assert.equal(listed.json().sessions.some((session: { id: string }) => session.id === handle), false);
+		assert.equal((await stack.sessions.list()).some((session) => session.id === handle), false);
 		for (const operation of [
 			{ method: "GET" as const, url: `/api/sessions/${handle}/messages` },
 			{ method: "GET" as const, url: `/api/sessions/${handle}/commands` },
 			{ method: "POST" as const, url: `/api/sessions/${handle}/model`, payload: { model: "fixture/model" } },
-			{ method: "DELETE" as const, url: `/api/sessions/${handle}` },
 		]) {
 			const result = await stack.app.inject(operation); assert.equal(result.statusCode, 410, result.body);
 		}
@@ -260,8 +258,6 @@ test("v4 HTTP: group Manager PS 不能经 Agent API 删除；最后 RoomSession 
 		const roomSessionId = room.activeRoomSessionId!;
 		assert.ok(await teams.participantSession(manager));
 
-		const agentDelete = await app.inject({ method: "DELETE", url: `/api/sessions/${manager}` });
-		assert.equal(agentDelete.statusCode, 409, agentDelete.body);
 		for (const operation of [
 			{ method: "POST" as const, url: `/api/sessions/${manager}/messages`, payload: { content: "绕过房间" } },
 			{ method: "POST" as const, url: `/api/sessions/${manager}/abort` },
@@ -271,7 +267,6 @@ test("v4 HTTP: group Manager PS 不能经 Agent API 删除；最后 RoomSession 
 			assert.equal(denied.statusCode, 409, denied.body);
 			assert.equal(denied.json().code, "participant_session_managed");
 		}
-		assert.equal(agentDelete.json().code, "participant_session_managed");
 		assert.ok(await teams.participantSession(manager), "Manager binding 必须保留");
 		assert.equal((await teams.getWindow(room.id))?.activeRoomSessionId, roomSessionId);
 
@@ -518,48 +513,16 @@ test("v4 HTTP: 房间活动/未读投影与已读", async () => {
 			if (timeline.json().events.length >= 2) break;
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
-		let activity = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/activity` });
-		for (let attempt = 0; attempt < 50 && activity.json().entry?.revision !== 1; attempt += 1) {
+		let summary = (await app.inject({ method: "GET", url: `/api/rooms/${room.id}` })).json().room as RoomSummary;
+		for (let attempt = 0; attempt < 50 && !summary.hasUnreadActivity; attempt += 1) {
 			await new Promise((resolve) => setTimeout(resolve, 20));
-			activity = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/activity` });
+			summary = (await app.inject({ method: "GET", url: `/api/rooms/${room.id}` })).json().room as RoomSummary;
 		}
-		assert.equal(activity.statusCode, 200, activity.body);
-		assert.equal(activity.json().hasUnreadActivity, true);
-		assert.equal(activity.json().entry.revision, 1, "自己的消息不制造新未读；仅 Agent final 推进 revision");
-		const summary = (await app.inject({ method: "GET", url: `/api/rooms/${room.id}` })).json().room as RoomSummary;
 		assert.equal(summary.hasUnreadActivity, true);
 		assert.equal(summary.activitySessionId, roomSessionId);
 		assert.equal(summary.roomSessions![0]!.hasUnreadActivity, true);
 		assert.equal((await app.inject({ method: "POST", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/read` })).statusCode, 200);
-		assert.equal((await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/activity` })).json().hasUnreadActivity, false);
 		assert.equal(((await app.inject({ method: "GET", url: `/api/rooms/${room.id}` })).json().room as RoomSummary).hasUnreadActivity, false);
-	} finally { await app.close(); await sessions.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("v4 HTTP: 房间公开事件搜索", async () => {
-	const { app, teams, sessions, dir } = await makeStack();
-	try {
-		await teams.upsertAgent({ name: "beta", description: "beta", invoke: { type: "command", command: "beta", runArgs: [] } });
-		const created = await app.inject({ method: "POST", url: "/api/rooms", headers: { "idempotency-key": randomUUID() }, payload: { type: "group", members: ["alpha", "beta"] } });
-		const room = created.json().room as RoomSummary;
-		const roomSessionId = room.roomSessionIds![0]!;
-		await app.inject({
-			method: "POST", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/messages`,
-			headers: { "idempotency-key": randomUUID() }, payload: { content: "请检查登录逻辑", mentions: ["alpha"] },
-		});
-		for (let attempt = 0; attempt < 50; attempt += 1) {
-			const timeline = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/timeline` });
-			if (timeline.json().events.length >= 2) break;
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		}
-		const search = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/search?q=${encodeURIComponent("登录")}` });
-		assert.equal(search.statusCode, 200, search.body);
-		assert.equal(search.json().hits.length, 1);
-		assert.match(search.json().hits[0].content, /登录/);
-		const miss = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/search?q=none` });
-		assert.equal(miss.json().hits.length, 0);
-		const invalid = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/search` });
-		assert.equal(invalid.statusCode, 400);
 	} finally { await app.close(); await sessions.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -688,7 +651,7 @@ test("v4 HTTP: Fork 在活动回合时 409，附件复制到目标命名空间",
 	} finally { release(); await app.close(); await sessions.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("v4 HTTP: Fork 幂等键重放同一目标，fork-targets 列截断点", async () => {
+test("v4 HTTP: Fork 幂等键重放同一目标", async () => {
 	const { app, teams, sessions, dir } = await makeStack();
 	try {
 		await teams.upsertAgent({ name: "beta", description: "beta", invoke: { type: "command", command: "beta", runArgs: [] } });
@@ -704,10 +667,6 @@ test("v4 HTTP: Fork 幂等键重放同一目标，fork-targets 列截断点", as
 			if (timeline.json().events.length >= 2) break;
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
-		const targets = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${sourceId}/fork-targets` });
-		assert.equal(targets.statusCode, 200, targets.body);
-		assert.equal(targets.json().lastEventSeq, 2);
-		assert.equal(targets.json().targets.length, 2);
 
 		const key = randomUUID();
 		const first = await app.inject({ method: "POST", url: `/api/rooms/${room.id}/sessions/${sourceId}/fork`, headers: { "idempotency-key": key }, payload: {} });
@@ -891,31 +850,6 @@ test("v4 HTTP: 公共摘要只含 RoomEvent 事实", async () => {
 		assert.equal(ranged.json().lastEventSeq, 2);
 		const invalidRange = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/summary?fromEventSeq=3&toEventSeq=1` });
 		assert.equal(invalidRange.statusCode, 400);
-	} finally { await app.close(); await sessions.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("v4 HTTP: 显式过程分享只接受本房间 Delegation", async () => {
-	const { app, teams, sessions, invoker, dir } = await makeStack();
-	try {
-		await teams.upsertAgent({ name: "beta", description: "beta", invoke: { type: "command", command: "beta", runArgs: [] } });
-		const created = await app.inject({ method: "POST", url: "/api/rooms", headers: { "idempotency-key": randomUUID() }, payload: { type: "group", members: ["alpha", "beta"] } });
-		const room = created.json().room as RoomSummary;
-		const roomSessionId = room.roomSessionIds![0]!;
-		const manager = (await teams.managerSession(room.id))!;
-		(invoker as unknown as { delegationsForManagerSession: (id: string) => Promise<Array<{ id: string }>> }).delegationsForManagerSession = async (id) => id === manager ? [{ id: "delegation-room-1" }] : [];
-		const shared = await app.inject({
-			method: "POST", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/process-share`,
-			payload: { delegationId: "delegation-room-1", name: "查询过程" },
-		});
-		assert.equal(shared.statusCode, 201, shared.body);
-		assert.equal(shared.json().event.kind, "artifact");
-		assert.equal(shared.json().event.artifactRefs[0].path, "delegation-room-1");
-		const unknown = await app.inject({
-			method: "POST", url: `/api/rooms/${room.id}/sessions/${roomSessionId}/process-share`,
-			payload: { delegationId: "delegation-other" },
-		});
-		assert.equal(unknown.statusCode, 404, unknown.body);
-		assert.equal(unknown.json().code, "delegation_not_found");
 	} finally { await app.close(); await sessions.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
 });
 

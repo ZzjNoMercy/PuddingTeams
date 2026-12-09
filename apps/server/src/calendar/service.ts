@@ -1,19 +1,13 @@
-import type { CalendarEvent, PublicationBatch } from "../knowledge/contracts.js";
-import { publicationManifestHash } from "../knowledge/contracts.js";
+import { publicationManifestHash, withKnowledgeMutation, type CalendarEvent, type PublicationBatch } from "../knowledge/contracts.js";
 import type { ContactsProjection } from "../knowledge/contacts.js";
 import type { KnowledgeBindingRegistry } from "../knowledge/bindings.js";
-import type { KnowledgeAcceptanceStore } from "../knowledge/acceptance.js";
-import { parseNoteFrontmatterFields } from "../knowledge/acceptance.js";
-import type { KnowledgeObservationService } from "../knowledge/observation.js";
+import { parseNoteFrontmatterFields, type KnowledgeAcceptanceStore } from "../knowledge/acceptance.js";
+import { readKnowledgeOperationContract, readNoteBytes, resolveNoteAbsolutePath, type KnowledgeObservationService } from "../knowledge/observation.js";
 import type { KnowledgeObjectStore } from "../knowledge/objects.js";
 import type { KnowledgeSourceStore } from "../knowledge/sources.js";
 import type { ReviewStore } from "../knowledge/wiki/review-store.js";
-import { resolveEffectiveSchema } from "../knowledge/schema-impact.js";
-import { schemaContentPrefix } from "../knowledge/schema-layout.js";
+import { resolveEffectiveSchema, schemaContentPrefix } from "../knowledge/schema-impact.js";
 import { validateTeamsNote } from "../knowledge/note-validation.js";
-import { readKnowledgeOperationContract } from "../knowledge/operation-contract.js";
-import { withKnowledgeMutation } from "../knowledge/mutation-lock.js";
-import { readNoteBytes, resolveNoteAbsolutePath } from "../knowledge/observation.js";
 import { hashBufferSha256 } from "../knowledge/hashing.js";
 import { CalendarError, CalendarStore, normalizeCalendarInput } from "./store.js";
 

@@ -5,8 +5,7 @@ import type { KnowledgeBinding } from "./contracts.js";
 import type { KnowledgeBindingRegistry } from "./bindings.js";
 import type { KnowledgeAcceptanceStore } from "./acceptance.js";
 import type { KnowledgeObjectStore } from "./objects.js";
-import { applyAndAcceptKnowledgePlan } from "./apply-plan.js";
-import { buildKnowledgePlan, KnowledgePlanError, type KnowledgePlanStore } from "./plans.js";
+import { applyAndAcceptKnowledgePlan, buildKnowledgePlan, KnowledgePlanError, type KnowledgePlanStore } from "./plans.js";
 import type { KnowledgeProbeStore } from "./probes.js";
 
 type SetupRecord = { status: "deferred" } | { status: "configured"; bindingId: string };

@@ -6,5 +6,4 @@ export interface SearchState { config: WebConfig; keys: Record<string,string>; t
 export const PROVIDERS: ProviderId[];
 export const PROVIDER_KEYS: Record<ProviderId,string>;
 export const DEFAULT_CONFIG: WebConfig;
-export class SearchError extends Error { category: string }
 export function testProvider(provider: ProviderId, state: SearchState, signal?: AbortSignal, transport?: unknown): Promise<{sources: unknown[]}>;

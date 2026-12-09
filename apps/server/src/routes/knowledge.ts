@@ -1,14 +1,12 @@
-import { schemaContentPrefix } from "../knowledge/schema-layout.js";
 import type { KnowledgeBinding } from "../knowledge/contracts.js";
-import { applyAndAcceptKnowledgePlan } from "../knowledge/apply-plan.js";
 import path from "node:path";
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { DomainError, sendDomainError } from "../platform/domain-error.js";
 import { KnowledgeBindingRegistry } from "../knowledge/bindings.js";
-import { probeKnowledgeRoot } from "../knowledge/probe.js";
 import { KnowledgeProbeStore } from "../knowledge/probes.js";
-import { buildKnowledgePlan, KnowledgePlanStore } from "../knowledge/plans.js";
+import { applyAndAcceptKnowledgePlan, buildKnowledgePlan, KnowledgePlanStore } from "../knowledge/plans.js";
 import { hashTeamsSchema, TEAMS_SCHEMA_PRESETS, validateTeamsSchema, type TeamsSchemaPreset } from "../knowledge/schema-presets.js";
-import { assessAcceptedNote, diffTeamsSchemas, resolveEffectiveSchema, type AffectedFile } from "../knowledge/schema-impact.js";
+import { assessAcceptedNote, diffTeamsSchemas, resolveEffectiveSchema, schemaContentPrefix, type AffectedFile } from "../knowledge/schema-impact.js";
 import { SchemaWriteError, writeTeamsSchema } from "../knowledge/schema-write.js";
 import { writeKnowledgeNote } from "../knowledge/note-write.js";
 import { KnowledgeReadError, listKnowledgeTree, readKnowledgeNote, type KnowledgeTreeNode } from "../knowledge/reader.js";
@@ -43,31 +41,13 @@ export interface KnowledgeRouteDeps {
 	selections?: KnowledgeSelectionStore;
 	setInteractionStatus?: InteractionStatusHandler;
 	/** 统一审计账本：素材→候选→审核→发布的通道证据链，只读查询。 */
-	audit?: Pick<KnowledgeAuditStore, "list" | "get">;
+	audit?: Pick<KnowledgeAuditStore, "list">;
 }
 
-class KnowledgeRouteError extends Error {
-	constructor(readonly code: "invalid_input" | "not_found" | "capability_unavailable" | "context_unavailable" | "baseline_conflict" | "schema_invalid", message: string,
-		readonly details?: unknown) {
-		super(message);
-	}
-}
+class KnowledgeRouteError extends DomainError<"invalid_input" | "not_found" | "capability_unavailable" | "context_unavailable" | "baseline_conflict" | "schema_invalid"> {}
 
-function sendKnowledgeError(reply: FastifyReply, error: unknown) {
-	const candidate = error instanceof Error ? (error as { code?: unknown }).code : undefined;
-	const code = typeof candidate === "string" ? candidate : undefined;
-	if (error instanceof Error && code) {
-		const status = code === "not_found" ? 404 : code === "invalid_input" || code === "invalid_path" || code === "schema_invalid" ? 400 :
-			code === "too_large" ? 413 : code === "capability_unavailable" ? 422 : 409;
-		const details = (error as { details?: unknown }).details;
-		return reply.code(status).send({ error: error.message, code, ...(details !== undefined ? { details } : {}) });
-	}
-	return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
-}
-
-async function ensureScan(deps: KnowledgeRouteDeps, bindingId: string, scan: () => Promise<ObservationRecord>): Promise<ObservationRecord> {
-	return await scan();
-}
+const sendKnowledgeError = (reply: FastifyReply, error: unknown) =>
+	sendDomainError(reply, error, { fallbackStatus: 400, includeDetails: true });
 
 async function schemaAffectedFiles(deps: KnowledgeRouteDeps, binding: KnowledgeBinding, current: TeamsSchemaPreset | null, next: TeamsSchemaPreset): Promise<AffectedFile[]> {
 	const ledger = await deps.acceptance.getSnapshot(binding.id);
@@ -215,11 +195,6 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 		} catch (error) { return sendKnowledgeError(reply, error); }
 	});
 
-	app.post<{ Body: { path?: string; name?: string; description?: string } }>("/api/knowledge/probe", async (req, reply) => {
-		try { return { probe: await probeKnowledgeRoot(req.body?.path ?? "") }; }
-		catch (error) { return sendKnowledgeError(reply, error); }
-	});
-
 	// T20 接入管理：探测（10 分钟 TTL）→ 计划（持久化）→ 应用（复核根身份后落盘）。
 	// intent=create 且目录不存在时返回"待创建"探测（targetExists:false），不写盘；省略或 bind 时行为不变。
 	app.post<{ Body: { path?: string; intent?: string } }>("/api/knowledge/probes", async (req, reply) => {
@@ -363,7 +338,7 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 			const binding = await registry.requireUsable(ownerId(), req.params.id);
 			const tree = await listKnowledgeTree(binding);
 			if (!deps) return { tree };
-			const scan = await ensureScan(deps, binding.id, () => deps.observation.scan(binding));
+			const scan = await deps.observation.scan(binding);
 			return { tree: joinTreeStatus(tree, scan) };
 		} catch (error) { return sendKnowledgeError(reply, error); }
 	});
@@ -379,7 +354,7 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 			if (version === "observed") {
 				const note = await readKnowledgeNote(binding, relativePath);
 				if (!deps) return { note };
-				const scan = await ensureScan(deps, binding.id, () => deps.observation.scan(binding));
+				const scan = await deps.observation.scan(binding);
 				const ledger = await deps.acceptance.getSnapshot(binding.id);
 				const entry = findLedgerEntry(ledger, scan, relativePath)?.entry;
 				return {
@@ -393,7 +368,7 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 				};
 			}
 			const services = requireDeps();
-			const scan = await ensureScan(services, binding.id, () => services.observation.scan(binding));
+			const scan = await services.observation.scan(binding);
 			const ledger = await services.acceptance.getSnapshot(binding.id);
 			const found = findLedgerEntry(ledger, scan, relativePath);
 			if (!found || found.entry.availability !== "current") throw new KnowledgeRouteError("not_found", "该笔记没有当前可读快照");
@@ -463,7 +438,7 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 		try {
 			const services = requireDeps();
 			const binding = await registry.requireUsable(ownerId(), req.params.id);
-			const record = await ensureScan(services, binding.id, () => services.observation.scan(binding));
+			const record = await services.observation.scan(binding);
 			const ledger = await services.acceptance.getSnapshot(binding.id);
 			return {
 				scannedAt: record.scannedAt,
@@ -506,7 +481,7 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 			if (!rawLink.trim()) throw new KnowledgeRouteError("invalid_input", "链接目标不能为空");
 			if (kind !== "wiki" && kind !== "md") throw new KnowledgeRouteError("invalid_input", "kind 仅支持 wiki/md");
 			if (kind === "md") assertValidNoteRelativePath(from);
-			const scan = await ensureScan(services, binding.id, () => services.observation.scan(binding));
+			const scan = await services.observation.scan(binding);
 			const ledger = await services.acceptance.getSnapshot(binding.id);
 			const diskPaths = [...scan.files.values()].filter((file) => file.state === "current").map((file) => file.path);
 			const titleOf = (relativePath: string): string =>
@@ -576,16 +551,6 @@ export function registerKnowledgeRoutes(app: FastifyInstance, registry: Knowledg
 				...(req.query.jobId ? { jobId: req.query.jobId } : {}),
 				...(req.query.kind ? { kind: req.query.kind as KnowledgeAuditKind } : {}), limit, offset });
 			return { events: result.events, total: result.total, limit, offset };
-		} catch (error) { return sendKnowledgeError(reply, error); }
-	});
-
-	app.get<{ Params: { id: string }; Querystring: { path?: string } }>("/api/knowledge/audit/:id", async (req, reply) => {
-		try {
-			const services = requireDeps();
-			if (!services.audit) throw new KnowledgeRouteError("capability_unavailable", "审计账本未装配");
-			const event = await services.audit.get(ownerId(), req.params.id);
-			if (!event) throw new KnowledgeRouteError("not_found", "审计事件不存在");
-			return { event };
 		} catch (error) { return sendKnowledgeError(reply, error); }
 	});
 }

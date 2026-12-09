@@ -2,9 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert";
 import {
 	parseWindowsFileV4,
-	participantContext,
-	pruneWindowsFileV4,
-	roomSessionContext,
 	WindowsV4ValidationError,
 	type WindowsFileV4,
 } from "./windows-v4.js";
@@ -93,33 +90,4 @@ test("windows v4: owner/命名空间/Workspace/版本错误 fail-closed", () => 
 	assert.throws(() => parseWindowsFileV4(workspace), /cwdSnapshot/);
 
 	assert.throws(() => parseWindowsFileV4({ ...fixture(), version: 3 }), /v4/);
-});
-
-test("windows v4: resolver 解析 Participant 与 RoomSession", () => {
-	const data = parseWindowsFileV4(fixture());
-	const participant = participantContext(data, "ps-worker");
-	assert.equal(participant?.window.id, "group");
-	assert.equal(participant?.participant.agentId, "worker-a");
-	assert.equal(participant?.active, true);
-	assert.equal(participantContext(data, "solo-1"), undefined);
-
-	const room = roomSessionContext(data, "room-2");
-	assert.equal(room?.window.id, "group");
-	assert.equal(room?.active, false);
-});
-
-test("windows v4: prune 保留被引用房间与 retired binding，删除孤儿", () => {
-	const data = fixture();
-	data.windows.group!.roomSessionIds = ["room-1"];
-	data.windows.group!.activeRoomSessionId = "room-1";
-	data.roomSessions["orphan"] = { roomSessionId: "orphan", roomId: "group", cwdSnapshot: "/workspace", createdAt };
-	data.participantSessions["ps-orphan"] = {
-		...data.participantSessions["ps-worker"]!, agentSessionId: "ps-orphan", roomSessionId: "orphan",
-	};
-	data.sessionRefs["ps-orphan"] = { sessionId: "ps-orphan", ownerAgentId: "worker-a", createdAt };
-	const pruned = pruneWindowsFileV4(data);
-	assert.deepEqual(Object.keys(pruned.roomSessions).sort(), ["room-1"]);
-	assert.deepEqual(Object.keys(pruned.participantSessions).sort(), ["ps-manager", "ps-retired", "ps-worker"]);
-	assert.equal(pruned.sessionRefs["ps-orphan"], undefined);
-	assert.ok(pruned.sessionRefs["solo-1"]);
 });

@@ -25,20 +25,34 @@ import type { AgentEvent } from "../agent-runtime/types.js";
 const schema = { formatVersion: 1, schemaId: "sdk-fixture", revision: 1, name: "SDK schema", description: "固定结构",
 	entities: [{ type: "fact", directory: "facts", fields: [{ name: "type", type: "text", required: true },
 		{ name: "title", type: "text", required: true }, { name: "sources", type: "text_list", required: true }] }], relations: [] };
-// 后台执行默认不代批：保持人审入口，publish 只出现在会话内 Worker 工具面。
-const expectedTools = ["knowledge_context", "knowledge_search", "knowledge_glob", "knowledge_read", "knowledge_links", "knowledge_submit_candidate"].sort();
+// 后台执行使用统一 File-as-API 工具面，且默认不代批：保持人审入口，publish 只出现在会话内 Worker 工具面。
+const expectedTools = [
+	"knowledge_context", "knowledge_search", "knowledge_glob", "knowledge_read", "knowledge_links",
+	"knowledge_task_ls", "knowledge_task_read", "knowledge_task_write", "knowledge_task_edit", "knowledge_task_grep",
+	"knowledge_submit_candidate",
+].sort();
+
 interface RequestBody {
 	tools?: Array<{ function?: { name?: string } }>;
 	messages?: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
 }
-interface PromptPayload { task: string; sources: Array<{ id: string; content: string }>; schema: typeof schema; operationContract: string; allowedSourceIds: string[] }
+interface SourceManifestEntry { id: string; kind: string; file: string; extracted?: string; originalHash: string }
+interface PromptPayload { task: string; taskFile: string; allowedSourceIds: string[]; sourcesManifest: SourceManifestEntry[] }
+
 function payload(body: RequestBody): PromptPayload {
 	for (const message of body.messages ?? []) {
 		if (message.role !== "user") continue;
 		const text = typeof message.content === "string" ? message.content : message.content?.map((block) => block.text ?? "").join("") ?? "";
-		try { const value = JSON.parse(text) as PromptPayload; if (value.sources && value.task) return value; } catch { /* Other SDK context messages. */ }
+		try { const value = JSON.parse(text) as PromptPayload; if (value.sourcesManifest && value.task) return value; } catch { /* Other SDK context messages. */ }
 	}
-	throw new Error("Missing actual Wiki Curator source payload");
+	throw new Error("Missing actual Wiki Curator task payload");
+}
+
+function parseToolMessages(body: RequestBody): Array<Record<string, unknown>> {
+	return (body.messages ?? []).filter(m => m.role === "tool").map(m => {
+		const text = typeof m.content === "string" ? m.content : m.content?.map(b => b.text ?? "").join("") ?? "";
+		try { return JSON.parse(text) as Record<string, unknown>; } catch { return { raw: text }; }
+	});
 }
 
 test("真实SDK复现目录和日期拒绝后修正：根绑定wiki目录候选可审核发布", { timeout: 30_000 }, async () => {
@@ -50,24 +64,36 @@ test("真实SDK复现目录和日期拒绝后修正：根绑定wiki目录候选�
 		try {
 			const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
 			const body = JSON.parse(Buffer.concat(chunks).toString()) as RequestBody;
-			const prompt = payload(body) as PromptPayload & { pathRules: { entityDirectories: Array<{ type: string; directory: string }> }; fieldFormats: { currentTimestamp: string } };
+			const prompt = payload(body);
 			turns++;
-			assert.equal(prompt.pathRules.entityDirectories[0]!.directory, "wiki/facts");
-			if (turns === 2) {
-				const feedback = JSON.stringify(body.messages);
-				assert.match(feedback, /invalid:created/); assert.match(feedback, /invalid_directory/);
-				assert.match(feedback, /wiki\/facts/); assert.match(feedback, /ISO/);
-			}
-			assert(turns <= 2, "正常修正只需两次模型调用");
-			const date = turns === 1 ? "2026-10-01" : prompt.fieldFormats.currentTimestamp;
-			const directory = turns === 1 ? "facts" : prompt.pathRules.entityDirectories[0]!.directory;
-			const content = `---\ntype: fact\ntitle: 修正测试\ncreated: ${date}\nupdated: ${date}\nsources: [${prompt.sources[0]!.id}]\n---\n# 修正测试\n隔离测试事实\n`;
-			const args = { pages: [{ path: `${directory}/repaired.md`, content, reason: "固定来源整理" }] };
 			const send = (delta: unknown, finishReason: string | null = null) => res.write(`data: ${JSON.stringify({ id: `repair-${turns}`, object: "chat.completion.chunk", created: 1780000000,
 				model: "fixture-model", choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`);
 			res.writeHead(200, { "content-type": "text/event-stream" });
-			send({ role: "assistant", tool_calls: [{ index: 0, id: `repair-${turns}`, type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify(args) } }] });
-			send({}, "tool_calls"); res.end("data: [DONE]\n\n");
+			const sourceId = prompt.allowedSourceIds[0]!;
+			if (turns === 1) {
+				// 故意写入错误目录和错误日期格式，触发校验失败
+				const bad = `---\ntype: fact\ntitle: 修正测试\ncreated: 2026-10-01\nupdated: 2026-10-01\nsources: [${sourceId}]\n---\n# 修正测试\n隔离测试事实\n`;
+				send({ role: "assistant", tool_calls: [{ index: 0, id: "repair-w1", type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/facts/repaired.md", content: bad }) } }] });
+				send({}, "tool_calls");
+			} else if (turns === 2) {
+				send({ role: "assistant", tool_calls: [{ index: 0, id: "repair-s1", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ summary: "初次提交" }) } }] });
+				send({}, "tool_calls");
+			} else if (turns === 3) {
+				const feedback = JSON.stringify(body.messages);
+				assert.match(feedback, /invalid:created/); assert.match(feedback, /invalid_directory/);
+				assert.match(feedback, /wiki\/facts/); assert.match(feedback, /ISO/);
+				const good = `---\ntype: fact\ntitle: 修正测试\ncreated: 2026-10-01T00:00:00.000Z\nupdated: 2026-10-01T00:00:00.000Z\nsources: [${sourceId}]\n---\n# 修正测试\n隔离测试事实\n`;
+				send({ role: "assistant", tool_calls: [
+					{ index: 0, id: "repair-discard", type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/facts/repaired.md", discard: true }) } },
+					{ index: 1, id: "repair-w2", type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/wiki/facts/repaired.md", content: good }) } },
+				] });
+				send({}, "tool_calls");
+			} else {
+				assert(turns <= 4, "修正后提交不超过 4 轮");
+				send({ role: "assistant", tool_calls: [{ index: 0, id: "repair-s2", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ summary: "修正后提交" }) } }] });
+				send({}, "tool_calls");
+			}
+			res.end("data: [DONE]\n\n");
 		} catch (error) { handlerError = error; res.writeHead(500).end("fixture failure"); }
 	});
 	let f: Awaited<ReturnType<typeof fixture>> | undefined;
@@ -87,7 +113,7 @@ test("真实SDK复现目录和日期拒绝后修正：根绑定wiki目录候选�
 		await f.service.waitForIdle(); assert.equal(handlerError, undefined);
 		const done = (await f.jobs.get(created.job.id))!;
 		assert.equal(done.status, "pending_review", done.failureCode);
-		assert.equal(done.contentPrefix, "wiki/"); assert.equal(turns, 2);
+		assert.equal(done.contentPrefix, "wiki/"); assert.equal(turns, 4);
 		assert.equal(done.diagnostics?.submitAttempts, 2); assert.equal(done.diagnostics?.submitErrors, 1);
 		assert.deepEqual(done.diagnostics?.validationErrors, ["invalid:created", "invalid:updated", "invalid_directory"]);
 		const batch = (await f.reviews.get(done.candidateBatchId!))!.batch;
@@ -124,7 +150,7 @@ async function fixture(root: string, workerTimeoutMs?: number) {
 	return { vault, cwd, teams, bindings, sources, binding, objects, acceptance, runtime, jobs, reviews, service, publisher };
 }
 
-test("真实聊天Worker SDK同会话prepare与submit，提交即停；续接查询不创建后台任务", { timeout: 30_000 }, async () => {
+test("真实聊天Worker SDK同会话prepare/read/write/submit，提交即停；续接查询不创建后台任务", { timeout: 30_000 }, async () => {
 	const root = await mkdtemp(path.join(tmpdir(), "pt-inline-wiki-sdk-"));
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = path.join(root, "pi-agent");
@@ -136,21 +162,24 @@ test("真实聊天Worker SDK同会话prepare与submit，提交即停；续接查
 			requests++;
 			const names = body.tools?.map(tool => tool.function?.name) ?? [];
 			assert(names.includes("knowledge_prepare_candidate")); assert(names.includes("knowledge_submit_candidate"));
-			assert(!names.includes("knowledge_request_curation"));
+			assert(names.includes("knowledge_task_write")); assert(!names.includes("knowledge_request_curation"));
 			assert(!names.some(name => ["bash", "read", "write", "edit"].includes(name ?? "")));
 			const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: `worker-${requests}`, object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			if (query) { send({ role: "assistant", content: "这是只读查询回答。" }); send({}, "stop"); }
 			else {
-				const prepared = body.messages?.filter(message => message.role === "tool").map(message => {
-					try { return JSON.parse(typeof message.content === "string" ? message.content : "{}"); } catch { return undefined; }
-				}).find(value => value?.context?.sources);
-				const name = prepared ? "knowledge_submit_candidate" : "knowledge_prepare_candidate";
-				if (prepared) {
-					assert.equal(prepared.context.sources[0].content, "用户提供的固定事实");
-					assert.equal(prepared.context.pathRules.entityDirectories[0].directory, "facts");
-				}
-				const args = prepared ? { bindingId, pages: [{ path: "facts/chat.md", reason: "来源事实整理", content: `---\ntype: fact\ntitle: 聊天事实\nsources: [${prepared.context.sources[0].id}]\n---\n# 聊天事实\n用户提供的固定事实\n` }] } : { bindingId, task: "当前会话整理事实" };
+				const toolResults = parseToolMessages(body);
+				const prepared = toolResults.find(v => (v.task as { sourcesManifest?: SourceManifestEntry[] } | undefined)?.sourcesManifest) as { task: { sourcesManifest: SourceManifestEntry[]; allowedSourceIds: string[] } } | undefined;
+				const readSource = toolResults.find(v => typeof v.path === "string" && String(v.path).startsWith("sources/")) as { content?: string } | undefined;
+				const wrote = toolResults.find(v => v.path === "library/facts/chat.md");
+				let name: string, args: unknown;
+				if (!prepared) { name = "knowledge_prepare_candidate"; args = { bindingId, task: "当前会话整理事实" }; }
+				else if (!readSource) { name = "knowledge_task_read"; args = { path: prepared.task.sourcesManifest[0]!.file }; }
+				else if (!wrote) {
+					assert.equal(readSource.content, "用户提供的固定事实");
+					name = "knowledge_task_write";
+					args = { path: "library/facts/chat.md", content: `---\ntype: fact\ntitle: 聊天事实\nsources: [${prepared.task.allowedSourceIds[0]}]\n---\n# 聊天事实\n${readSource.content}\n` };
+				} else { name = "knowledge_submit_candidate"; args = { bindingId, summary: "来源事实整理" }; }
 				send({ role: "assistant", tool_calls: [{ index: 0, id: `worker-call-${requests}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }); send({}, "tool_calls");
 			}
 			res.end("data: [DONE]\n\n");
@@ -169,7 +198,7 @@ test("真实聊天Worker SDK同会话prepare与submit，提交即停；续接查
 			knowledgeFor: async () => f!.service.workerSurface(await f!.runtime.mount(scope, [bindingId]), { ...scope, operationId: `turn-${++invocation}`, sourceText: "用户提供的固定事实" }, "wiki") });
 		const events: AgentEvent[] = [];
 		for await (const event of driver.run({ requestId: "worker-run", message: "请将我的事实整理为待审核候选" }, { cwd: f.cwd, env: {}, delegationId: "same-worker" })) events.push(event);
-		assert.equal(handlerError, undefined); assert.equal(requests, 2, "仅prepare和submit两次工具轮，无第三次模型请求或另一整理会话");
+		assert.equal(handlerError, undefined); assert.equal(requests, 4, "prepare → read → write → submit 四轮即停，无额外整理会话");
 		const completed = [...events].reverse().find(event => event.type === "completed"); assert.ok(completed && completed.type === "completed");
 		sessionHandle = completed.result.sessionHandle;
 		assert.match(completed.result.content ?? "", /pending_review/); assert.match(completed.result.content ?? "", /reviewUrl/);
@@ -181,7 +210,7 @@ test("真实聊天Worker SDK同会话prepare与submit，提交即停；续接查
 		const followup: AgentEvent[] = [];
 		for await (const event of driver.continue({ requestId: "worker-query", sessionHandle: sessionHandle!, message: "只读解释这个结果" }, { cwd: f.cwd, env: {}, delegationId: "query" })) followup.push(event);
 		const answer = [...followup].reverse().find(event => event.type === "completed"); assert.ok(answer && answer.type === "completed");
-		assert.equal(answer.result.content, "这是只读查询回答。"); assert.equal((await f.jobs.list()).length, 1); assert.equal(requests, 3);
+		assert.equal(answer.result.content, "这是只读查询回答。"); assert.equal((await f.jobs.list()).length, 1); assert.equal(requests, 5);
 	} finally {
 		if (sessionHandle) liveWorkerSession(sessionHandle)?.dispose();
 		await f?.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
@@ -190,7 +219,7 @@ test("真实聊天Worker SDK同会话prepare与submit，提交即停；续接查
 	}
 });
 
-test("真实 WikiCurator 默认 generate 经 SDK 提交、人审发布，工具后契约变化阻止下一轮模型请求", { timeout: 30_000 }, async () => {
+test("真实 WikiCurator 默认 generate 经 SDK File-as-API 提交、人审发布，工具后契约变化阻止下一轮模型请求", { timeout: 30_000 }, async () => {
 	const root = await mkdtemp(path.join(tmpdir(), "pt-curator-sdk-"));
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = path.join(root, "pi-agent");
 	const requests: Array<{ mode: string; body: RequestBody }> = [];
@@ -201,18 +230,35 @@ test("真实 WikiCurator 默认 generate 经 SDK 提交、人审发布，工具�
 			const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
 			const body = JSON.parse(Buffer.concat(chunks).toString()) as RequestBody; requests.push({ mode, body });
 			const prompt = payload(body);
-			assert.deepEqual(prompt.schema, schema); assert.match(prompt.operationContract, /固定库契约v1/);
-			assert.deepEqual(prompt.allowedSourceIds, prompt.sources.map((source) => source.id));
-			const entity = prompt.schema.entities[0]!;
-			submittedBytes = `---\ntype: ${entity.type}\ntitle: SDK事实\nsources: [${prompt.sources.map((source) => source.id).join(", ")}]\n---\n# SDK事实\n${prompt.sources.map((source) => source.content).join("\n")}\n`;
-			const name = mode === "submit" ? "knowledge_submit_candidate" : "knowledge_read";
-			const args = mode === "submit" ? { pages: [{ path: `${entity.directory}/sdk.md`, content: submittedBytes, reason: "固定来源与结构整理" }] }
-				: { bindingId: targetBindingId, noteRef: "facts/baseline.md" };
 			const id = `curator-fixture-${requests.length}`;
 			const send = (delta: unknown, finishReason: string | null = null) => res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1780000000,
 				model: "fixture-model", choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`);
 			res.writeHead(200, { "content-type": "text/event-stream" });
-			send({ role: "assistant", tool_calls: [{ index: 0, id: `tool-${requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }); send({}, "tool_calls");
+			if (mode === "contract") {
+				send({ role: "assistant", tool_calls: [{ index: 0, id: `tool-${requests.length}`, type: "function", function: { name: "knowledge_read", arguments: JSON.stringify({ bindingId: targetBindingId, noteRef: "facts/baseline.md" }) } }] });
+				send({}, "tool_calls");
+			} else {
+				const toolResults = parseToolMessages(body);
+				const readMap = new Map(toolResults.filter(v => typeof v.path === "string" && typeof v.content === "string").map(v => [String(v.path), String(v.content)]));
+				const wrote = toolResults.some(v => v.path === "library/facts/sdk.md");
+				if (!readMap.has("AGENTS.md")) {
+					const calls = ["AGENTS.md", "wiki.schema.json", ...prompt.sourcesManifest.map(s => s.file)].map((p, index) => ({
+						index, id: `read-${index}`, type: "function", function: { name: "knowledge_task_read", arguments: JSON.stringify({ path: p }) },
+					}));
+					send({ role: "assistant", tool_calls: calls }); send({}, "tool_calls");
+				} else if (!wrote) {
+					assert.deepEqual(JSON.parse(readMap.get("wiki.schema.json")!), schema);
+					assert.match(readMap.get("AGENTS.md")!, /固定库契约v1/);
+					const contents = prompt.sourcesManifest.map(s => readMap.get(s.file)!);
+					assert.deepEqual(contents, ["原始文字：项目日期2026-10-23。", "# 原始附件\n事实仍需审核。\n"]);
+					submittedBytes = `---\ntype: fact\ntitle: SDK事实\nsources: [${prompt.allowedSourceIds.join(", ")}]\n---\n# SDK事实\n${contents.join("\n")}\n`;
+					send({ role: "assistant", tool_calls: [{ index: 0, id: "write-sdk", type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/facts/sdk.md", content: submittedBytes }) } }] });
+					send({}, "tool_calls");
+				} else {
+					send({ role: "assistant", tool_calls: [{ index: 0, id: "submit-sdk", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ summary: "固定来源与结构整理" }) } }] });
+					send({}, "tool_calls");
+				}
+			}
 			res.end("data: [DONE]\n\n");
 		} catch (error) { handlerError = error; res.writeHead(500).end("fixture assertion failed"); }
 	});
@@ -230,10 +276,7 @@ test("真实 WikiCurator 默认 generate 经 SDK 提交、人审发布，工具�
 		await success.service.waitForIdle(); assert.equal(handlerError, undefined);
 		const finished = (await success.jobs.get(created.job.id))!;
 		assert.equal(finished.status, "pending_review", JSON.stringify(finished));
-		assert.equal(requests.length, 1, "提交成功即停在候选边界，不需第二轮模型请求");
-		const actualPrompt = payload(requests[0]!.body);
-		assert.deepEqual(actualPrompt.sources.map((source) => source.id), created.job.sources.map((source) => source.id));
-		assert.deepEqual(actualPrompt.sources.map((source) => source.content), ["原始文字：项目日期2026-10-23。", "# 原始附件\n事实仍需审核。\n"]);
+		assert.equal(requests.length, 3, "read → write → submit 三轮即停在候选边界");
 		assert.deepEqual(await readdir(success.vault), ["AGENTS.md", "wiki.schema.json"]);
 		assert.deepEqual(await readdir(success.cwd), []);
 		const record = (await success.reviews.get(finished.candidateBatchId!))!;
@@ -270,7 +313,7 @@ test("真实 WikiCurator 默认 generate 经 SDK 提交、人审发布，工具�
 		assert.ok(!JSON.stringify(requests).includes("BASELINE_SECRET_MUST_NOT_REACH_SECOND_PROVIDER"));
 		assert.deepEqual(await contract.reviews.list(), []);
 		assert.equal(await readFile(path.join(contract.vault, "facts", "baseline.md"), "utf8"), baselineBytes);
-		for (const request of requests) assert.deepEqual(request.body.tools?.map((tool) => tool.function?.name).sort(), expectedTools, "实际 SDK provider tools 仅5知识工具和提交，没有原生/MCP工具");
+		for (const request of requests) assert.deepEqual(request.body.tools?.map((tool) => tool.function?.name).sort(), expectedTools, "实际 SDK provider tools 仅知识读工具、受限任务文件工具和提交，没有原生/MCP工具");
 	} finally {
 		await success?.service.waitForIdle(); await contract?.service.waitForIdle(); server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve())); resetSharedModelRuntime();
@@ -279,143 +322,170 @@ test("真实 WikiCurator 默认 generate 经 SDK 提交、人审发布，工具�
 	}
 });
 
-test("视觉真实SDK提取后才生成候选；空结果可原件重试；文本模型阻断；契约改变阻断", {timeout:45000}, async()=>{
- const root=await mkdtemp(path.join(tmpdir(),"pt-vision-sdk-")), previous=process.env.PI_CODING_AGENT_DIR;
- process.env.PI_CODING_AGENT_DIR=path.join(root,"agent");
- const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC","base64"); // pi 1.x photon 无法解码旧 1x1 fixture，换成可解码的 8x8 PNG
- let mode="success",error:unknown,active:Awaited<ReturnType<typeof fixture>>;
- const fixtures:Array<Awaited<ReturnType<typeof fixture>>>=[],requests:Array<{mode:string;image:boolean}>=[];
- const server=createServer(async(req,res)=>{try{
-  const chunks:Buffer[]=[];for await(const c of req)chunks.push(c as Buffer);const body=JSON.parse(Buffer.concat(chunks).toString()) as RequestBody;
-  const image=JSON.stringify(body.messages).includes('"image_url"');requests.push({mode,image});const id=`vision-${requests.length}`;
-  res.writeHead(200,{"content-type":"text/event-stream"});
-  const send=(delta:unknown,finish:string|null=null)=>res.write(`data: ${JSON.stringify({id,object:"chat.completion.chunk",created:1780000000,model:"fixture-model",choices:[{index:0,delta,finish_reason:finish}]})}\n\n`);
-  if(image){
-   assert.equal(body.tools?.length??0,0);if(mode==="contract")await writeFile(path.join(active.vault,"AGENTS.md"),"契约改动");
-   send({role:"assistant",content:JSON.stringify({segments:mode==="empty"?[]:[{text:"图片日期2026-10-23",region:{x:0,y:0,width:1,height:1},warnings:["数字需核对"]}],warnings:[]})});send({},"stop");
-  }else{
-   const p=payload(body);assert(p.sources.some(s=>s.content.includes("图片日期")));
-   const content=`---\ntype: fact\ntitle: 图像\nsources: [${p.sources.map(s=>s.id).join(", ")}]\n---\n# 图像\n${p.sources.map(s=>s.content).join("\n")}\n`;
-   send({role:"assistant",tool_calls:[{index:0,id:`tool-${id}`,type:"function",function:{name:"knowledge_submit_candidate",arguments:JSON.stringify({pages:[{path:"facts/image.md",content,reason:"提取待人审"}]})}}]});send({},"tool_calls");
-  }res.end("data: [DONE]\n\n");
- }catch(e){error=e;res.writeHead(500).end();}});
- try{
-  await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});const address=server.address();assert(address&&typeof address==="object");
-  await upsertCustomProvider("curator-sdk-fixture",{name:"vision",baseUrl:`http://127.0.0.1:${address.port}/v1`,api:"openai-completions",models:[{id:"fixture-model",vision:true},{id:"text-only"}]});
-  const authPath=path.join(root,"auth.json");await writeFile(authPath,JSON.stringify({"curator-sdk-fixture":{type:"api_key",key:"fixture-only"}}));resetSharedModelRuntime();configureSharedModelRuntime({authPath});
-  const make=async(name:string)=>{const dir=path.join(root,name);await mkdir(dir);const f=await fixture(dir);fixtures.push(f);active=f;return f;};
-  const input=(f:Awaited<ReturnType<typeof fixture>>,op:string)=>({ownerId:"owner",operationId:op,bindingId:f.binding.id,agentId:"wiki",task:"按图整理，待人审",uploads:[{filename:"image.png",mediaType:"image/png",data:png.toString("base64")}]});
-  const f=await make("success"),start=await f.service.create(input(f,"vision"));await f.service.waitForIdle();assert.equal(error,undefined);
-  const done=(await f.jobs.get(start.job.id))!;assert.equal(done.status,"pending_review",JSON.stringify(done));assert.deepEqual(requests.map(r=>r.image),[true,false]);
-  const image=done.sources.find(s=>s.kind==="image")!;assert(image.extraction);assert.equal(image.derivedFrom,start.job.sources[1]!.id);assert.equal((await f.sources.get("owner",image.derivedFrom!))!.status,"needs_attention");
-  assert.deepEqual((await f.sources.readOriginal("owner",image.id)).bytes,png);assert(image.warnings.includes("数字需核对"));assert.deepEqual((await readdir(f.vault)).sort(),["AGENTS.md","wiki.schema.json"]);
-  const record=(await f.reviews.get(done.candidateBatchId!))!,approved=await f.reviews.decide({batchId:record.batch.id,operationId:"human",actorId:"owner",decision:"approve",manifestHash:record.batch.manifestHash,reviewedFiles:record.batch.files.map(file=>file.targetPath)});
-  const page=record.batch.files.find(file=>file.targetPath==="facts/image.md")!,asset=record.batch.files.find(file=>file.kind==="image")!;assert(asset);assert.match((await f.objects.get(page.candidateHash!)).toString(),/!\[.*\]\(\.\.\/assets\/images\/[a-f0-9]{64}\.png\)/);
-  await f.publisher.onApproved(record.batch,approved.decision);assert.equal((await f.reviews.get(record.batch.id))!.status,"published");assert.equal(await readFile(path.join(f.vault,"facts/image.md"),"utf8"),(await f.objects.get(page.candidateHash!)).toString());assert.deepEqual(await readFile(path.join(f.vault,asset.targetPath)),png);
-  mode="empty";const empty=await make("empty"),fail=await empty.service.create(input(empty,"empty"));await empty.service.waitForIdle();assert.equal((await empty.jobs.get(fail.job.id))!.status,"needs_attention");assert.deepEqual(await empty.reviews.list(),[]);
-  mode="retry";const retry=await empty.service.retry("owner",fail.job.id,"retry"),replay=await empty.service.retry("owner",fail.job.id,"retry");assert.equal(replay.job.id,retry.job.id);assert(replay.replayed);await empty.service.waitForIdle();assert.equal((await empty.jobs.get(retry.job.id))!.status,"pending_review");assert.equal((await empty.jobs.get(fail.job.id))!.status,"needs_attention");
-  mode="text-only";const text=await make("text"),wiki=(await text.teams.getAgent("wiki"))!;await text.teams.upsertAgent({...wiki,connector:{...wiki.connector!,config:{model:"curator-sdk-fixture/text-only"}}});
-  const unsupported=await text.service.create(input(text,"text"));await text.service.waitForIdle();assert.match((await text.jobs.get(unsupported.job.id))!.failureCode!,/不支持图片/);assert.equal(requests.filter(r=>r.mode==="text-only").length,0);
-  mode="contract";const changed=await make("contract"),job=await changed.service.create(input(changed,"contract"));await changed.service.waitForIdle();assert.equal((await changed.jobs.get(job.job.id))!.status,"needs_attention");assert.equal(requests.filter(r=>r.mode==="contract").length,1);assert.deepEqual(await changed.reviews.list(),[]);assert.equal(error,undefined);
- }finally{for(const f of fixtures)await f.service.waitForIdle();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));resetSharedModelRuntime();if(previous===undefined)delete process.env.PI_CODING_AGENT_DIR;else process.env.PI_CODING_AGENT_DIR=previous;await rm(root,{recursive:true,force:true});}
+test("视觉真实SDK提取后才生成候选；空结果可原件重试；文本模型阻断；契约改变阻断", { timeout: 45000 }, async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "pt-vision-sdk-")), previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
+	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC", "base64");
+	let mode = "success", error: unknown, active: Awaited<ReturnType<typeof fixture>>;
+	const fixtures: Array<Awaited<ReturnType<typeof fixture>>> = [], requests: Array<{ mode: string; image: boolean }> = [];
+	const server = createServer(async (req, res) => {
+		try {
+			const chunks: Buffer[] = []; for await (const c of req) chunks.push(c as Buffer);
+			const body = JSON.parse(Buffer.concat(chunks).toString()) as RequestBody;
+			const image = JSON.stringify(body.messages).includes('"image_url"');
+			requests.push({ mode, image }); const id = `vision-${requests.length}`;
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			const send = (delta: unknown, finish: string | null = null) => res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+			if (image) {
+				assert.equal(body.tools?.length ?? 0, 0); if (mode === "contract") await writeFile(path.join(active.vault, "AGENTS.md"), "契约改动");
+				send({ role: "assistant", content: JSON.stringify({ segments: mode === "empty" ? [] : [{ text: "图片日期2026-10-23", region: { x: 0, y: 0, width: 1, height: 1 }, warnings: ["数字需核对"] }], warnings: [] }) }); send({}, "stop");
+			} else {
+				const p = payload(body);
+				const toolResults = parseToolMessages(body);
+				const extractedEntry = p.sourcesManifest.find(s => s.extracted)!;
+				const extractedRead = toolResults.find(v => v.path === extractedEntry.extracted) as { content?: string } | undefined;
+				const wrote = toolResults.some(v => v.path === "library/facts/image.md");
+				if (!extractedRead) {
+					send({ role: "assistant", tool_calls: [{ index: 0, id: `read-${id}`, type: "function", function: { name: "knowledge_task_read", arguments: JSON.stringify({ path: extractedEntry.extracted }) } }] }); send({}, "tool_calls");
+				} else if (!wrote) {
+					assert(extractedRead.content?.includes("图片日期"));
+					const content = `---\ntype: fact\ntitle: 图像\nsources: [${p.allowedSourceIds.join(", ")}]\n---\n# 图像\n${extractedRead.content}\n`;
+					send({ role: "assistant", tool_calls: [{ index: 0, id: `write-${id}`, type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/facts/image.md", content }) } }] }); send({}, "tool_calls");
+				} else {
+					send({ role: "assistant", tool_calls: [{ index: 0, id: `submit-${id}`, type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ summary: "提取待人审" }) } }] }); send({}, "tool_calls");
+				}
+			}
+			res.end("data: [DONE]\n\n");
+		} catch (e) { error = e; res.writeHead(500).end(); }
+	});
+	try {
+		await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+		const address = server.address(); assert(address && typeof address === "object");
+		await upsertCustomProvider("curator-sdk-fixture", { name: "vision", baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", models: [{ id: "fixture-model", vision: true }, { id: "text-only" }] });
+		const authPath = path.join(root, "auth.json"); await writeFile(authPath, JSON.stringify({ "curator-sdk-fixture": { type: "api_key", key: "fixture-only" } })); resetSharedModelRuntime(); configureSharedModelRuntime({ authPath });
+		const make = async (name: string) => { const dir = path.join(root, name); await mkdir(dir); const f = await fixture(dir); fixtures.push(f); active = f; return f; };
+		const input = (f: Awaited<ReturnType<typeof fixture>>, op: string) => ({ ownerId: "owner", operationId: op, bindingId: f.binding.id, agentId: "wiki", task: "按图整理，待人审", uploads: [{ filename: "image.png", mediaType: "image/png", data: png.toString("base64") }] });
+		const f = await make("success"), start = await f.service.create(input(f, "vision")); await f.service.waitForIdle(); assert.equal(error, undefined);
+		const done = (await f.jobs.get(start.job.id))!; assert.equal(done.status, "pending_review", JSON.stringify(done)); assert.deepEqual(requests.map(r => r.image), [true, false, false, false]);
+		const image = done.sources.find(s => s.kind === "image")!; assert(image.extraction); assert.equal(image.derivedFrom, start.job.sources[1]!.id); assert.equal((await f.sources.get("owner", image.derivedFrom!))!.status, "needs_attention");
+		assert.deepEqual((await f.sources.readOriginal("owner", image.id)).bytes, png); assert(image.warnings.includes("数字需核对")); assert.deepEqual((await readdir(f.vault)).sort(), ["AGENTS.md", "wiki.schema.json"]);
+		const record = (await f.reviews.get(done.candidateBatchId!))!, approved = await f.reviews.decide({ batchId: record.batch.id, operationId: "human", actorId: "owner", decision: "approve", manifestHash: record.batch.manifestHash, reviewedFiles: record.batch.files.map(file => file.targetPath) });
+		const page = record.batch.files.find(file => file.targetPath === "facts/image.md")!, asset = record.batch.files.find(file => file.kind === "image")!; assert(asset); assert.match((await f.objects.get(page.candidateHash!)).toString(), /!\[.*\]\(\.\.\/assets\/images\/[a-f0-9]{64}\.png\)/);
+		await f.publisher.onApproved(record.batch, approved.decision); assert.equal((await f.reviews.get(record.batch.id))!.status, "published"); assert.equal(await readFile(path.join(f.vault, "facts/image.md"), "utf8"), (await f.objects.get(page.candidateHash!)).toString()); assert.deepEqual(await readFile(path.join(f.vault, asset.targetPath)), png);
+		mode = "empty"; const empty = await make("empty"), fail = await empty.service.create(input(empty, "empty")); await empty.service.waitForIdle(); assert.equal((await empty.jobs.get(fail.job.id))!.status, "needs_attention"); assert.deepEqual(await empty.reviews.list(), []);
+		mode = "retry"; const retry = await empty.service.retry("owner", fail.job.id, "retry"), replay = await empty.service.retry("owner", fail.job.id, "retry"); assert.equal(replay.job.id, retry.job.id); assert(replay.replayed); await empty.service.waitForIdle(); assert.equal((await empty.jobs.get(retry.job.id))!.status, "pending_review"); assert.equal((await empty.jobs.get(fail.job.id))!.status, "needs_attention");
+		mode = "text-only"; const text = await make("text"), wiki = (await text.teams.getAgent("wiki"))!; await text.teams.upsertAgent({ ...wiki, connector: { ...wiki.connector!, config: { model: "curator-sdk-fixture/text-only" } } });
+		const unsupported = await text.service.create(input(text, "text")); await text.service.waitForIdle(); assert.match((await text.jobs.get(unsupported.job.id))!.failureCode!, /不支持图片/); assert.equal(requests.filter(r => r.mode === "text-only").length, 0);
+		mode = "contract"; const changed = await make("contract"), job = await changed.service.create(input(changed, "contract")); await changed.service.waitForIdle(); assert.equal((await changed.jobs.get(job.job.id))!.status, "needs_attention"); assert.equal(requests.filter(r => r.mode === "contract").length, 1); assert.deepEqual(await changed.reviews.list(), []); assert.equal(error, undefined);
+	} finally { for (const f of fixtures) await f.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); resetSharedModelRuntime(); if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; await rm(root, { recursive: true, force: true }); }
 });
 
 test("真实SDK精确诊断结束状态；aborted partialcall零候选，已CAS提交不被超时改失败", { timeout: 30_000 }, async () => {
- const root = await mkdtemp(path.join(tmpdir(), "pt-curator-feedback-sdk-")), oldAgentDir = process.env.PI_CODING_AGENT_DIR;
- process.env.PI_CODING_AGENT_DIR = path.join(root, "pi-agent");
- let mode = "stop", handlerError: unknown; const requests: RequestBody[] = [];
- const server = createServer(async (req, res) => {
-  try {
-   const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
-   const body = JSON.parse(Buffer.concat(chunks).toString()) as RequestBody; requests.push(body);
-   const prompt = payload(body); assert.deepEqual(body.tools?.map(tool => tool.function?.name).sort(), expectedTools);
-   if (mode === "error") { res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "PRIVATE_PROVIDER_ERROR_NEVER_IN_DIAGNOSTICS", type: "invalid_request_error" } })); return; }
-   res.writeHead(200, { "content-type": "text/event-stream" });
-   const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: "feedback-fixture", object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-   if (mode === "stop") { send({ role: "assistant", content: "已经整理并进入审核（模型假成功）" }); send({}, "stop"); }
-   else {
-    const args = { pages: [{ path: "facts/feedback.md", content: `---\ntype: fact\ntitle: 事实\nsources: [${prompt.sources[0]!.id}]\n---\n已获准事实\n`, reason: "固定来源" }] };
-    send({ role: "assistant", tool_calls: [{ index: 0, id: "submit-call", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify(args) } }] });
-    if (mode === "timeout") return;
-    send({}, mode === "length" ? "length" : "tool_calls");
-   }
-   res.end("data: [DONE]\n\n");
-  } catch (error) { handlerError = error; res.writeHead(500).end(); }
- });
- const fixtures: Array<Awaited<ReturnType<typeof fixture>>> = [];
- try {
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  const address = server.address(); assert(address && typeof address === "object");
-  await upsertCustomProvider("curator-sdk-fixture", { name: "Feedback fixture", baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", models: [{ id: "fixture-model" }] });
-  const authPath = path.join(root, "auth.json"); await writeFile(authPath, JSON.stringify({ "curator-sdk-fixture": { type: "api_key", key: "fixture-only" } }));
-  resetSharedModelRuntime(); configureSharedModelRuntime({ authPath });
-  for (const entry of [{ mode: "stop", code: "worker_no_submission", stop: "stop" }, { mode: "length", code: "model_output_limit", stop: "length" }, { mode: "error", code: "model_error", stop: "error" }, { mode: "timeout", code: "model_timeout", stop: "aborted" }, { mode: "late_submission", code: null, stop: null }]) {
-   mode = entry.mode; const location = path.join(root, mode); await mkdir(location);
-	const f = await fixture(location, mode === "timeout" || mode === "late_submission" ? 500 : 5_000); fixtures.push(f);
-   if (mode === "late_submission") {
-    const register = f.reviews.registerCandidate.bind(f.reviews);
-    f.reviews.registerCandidate = async (...args) => { await new Promise(resolve => setTimeout(resolve, 800)); return register(...args); };
-   }
-   const beforeRequests = requests.length;
-   const created = await f.service.create({ ownerId: "owner", operationId: mode, bindingId: f.binding.id, agentId: "wiki", task: "整理事实", sourceText: "PRIVATE_USER_SOURCE_NEVER_IN_DIAGNOSTICS" });
-   await f.service.waitForIdle(); const job = (await f.jobs.get(created.job.id))!;
-   assert.equal(handlerError, undefined); assert.equal(requests.length - beforeRequests, 1, "不自动追加模型轮次");
-   assert.equal(job.diagnostics?.modelTurns, 1); assert(!JSON.stringify(job.diagnostics).includes("PRIVATE_"));
-   assert.deepEqual(await readdir(f.vault), ["AGENTS.md", "wiki.schema.json"]);
-   if (entry.code) {
-    assert.equal(job.status, "failed", JSON.stringify(job)); assert.equal(job.failureCode, entry.code); assert.equal(job.diagnostics?.stopReason, entry.stop);
-    assert.equal(job.diagnostics?.submitAttempts, 0); assert.equal(job.candidateBatchId, undefined); assert.deepEqual(await f.reviews.list(), []);
-    const replay = await f.service.create({ ownerId: "owner", operationId: mode, bindingId: f.binding.id, agentId: "wiki", task: "整理事实", sourceText: "PRIVATE_USER_SOURCE_NEVER_IN_DIAGNOSTICS" });
-    assert.equal(replay.job.status, "failed"); assert.equal(replay.job.id, job.id); assert(replay.replayed);
-   } else {
-    assert.equal(job.status, "pending_review", JSON.stringify(job)); assert.equal(job.diagnostics?.submitAttempts, 1); assert.equal(job.failureCode, undefined);
-    assert.equal((await f.reviews.get(job.candidateBatchId!))!.status, "pending_review");
-   }
-  }
- } finally {
-  for (const f of fixtures) await f.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
-  resetSharedModelRuntime(); if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
-  await rm(root, { recursive: true, force: true });
- }
+	const root = await mkdtemp(path.join(tmpdir(), "pt-curator-feedback-sdk-")), oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = path.join(root, "pi-agent");
+	let mode = "stop", handlerError: unknown; const requests: RequestBody[] = [];
+	const server = createServer(async (req, res) => {
+		try {
+			const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
+			const body = JSON.parse(Buffer.concat(chunks).toString()) as RequestBody; requests.push(body);
+			const prompt = payload(body); assert.deepEqual(body.tools?.map(tool => tool.function?.name).sort(), expectedTools);
+			if (mode === "error") { res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "PRIVATE_PROVIDER_ERROR_NEVER_IN_DIAGNOSTICS", type: "invalid_request_error" } })); return; }
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: "feedback-fixture", object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+			if (mode === "stop") { send({ role: "assistant", content: "已经整理并进入审核（模型假成功）" }); send({}, "stop"); }
+			else if (mode === "late_submission") {
+				const wrote = parseToolMessages(body).some(v => v.path === "library/facts/feedback.md");
+				if (!wrote) {
+					const content = `---\ntype: fact\ntitle: 事实\nsources: [${prompt.allowedSourceIds[0]}]\n---\n已获准事实\n`;
+					send({ role: "assistant", tool_calls: [{ index: 0, id: "write-call", type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/facts/feedback.md", content }) } }] });
+				} else {
+					send({ role: "assistant", tool_calls: [{ index: 0, id: "submit-call", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ summary: "固定来源" }) } }] });
+				}
+				send({}, "tool_calls");
+			} else {
+				send({ role: "assistant", tool_calls: [{ index: 0, id: "submit-call", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ summary: "固定来源" }) } }] });
+				if (mode === "timeout") return;
+				send({}, mode === "length" ? "length" : "tool_calls");
+			}
+			res.end("data: [DONE]\n\n");
+		} catch (error) { handlerError = error; res.writeHead(500).end(); }
+	});
+	const fixtures: Array<Awaited<ReturnType<typeof fixture>>> = [];
+	try {
+		await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+		const address = server.address(); assert(address && typeof address === "object");
+		await upsertCustomProvider("curator-sdk-fixture", { name: "Feedback fixture", baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", models: [{ id: "fixture-model" }] });
+		const authPath = path.join(root, "auth.json"); await writeFile(authPath, JSON.stringify({ "curator-sdk-fixture": { type: "api_key", key: "fixture-only" } }));
+		resetSharedModelRuntime(); configureSharedModelRuntime({ authPath });
+		for (const entry of [{ mode: "stop", code: "worker_no_submission", stop: "stop" }, { mode: "length", code: "model_output_limit", stop: "length" }, { mode: "error", code: "model_error", stop: "error" }, { mode: "timeout", code: "model_timeout", stop: "aborted" }, { mode: "late_submission", code: null, stop: null }]) {
+			mode = entry.mode; const location = path.join(root, mode); await mkdir(location);
+			const f = await fixture(location, mode === "timeout" || mode === "late_submission" ? 500 : 5_000); fixtures.push(f);
+			if (mode === "late_submission") {
+				const register = f.reviews.registerCandidate.bind(f.reviews);
+				f.reviews.registerCandidate = async (...args) => { await new Promise(resolve => setTimeout(resolve, 800)); return register(...args); };
+			}
+			const beforeRequests = requests.length;
+			const created = await f.service.create({ ownerId: "owner", operationId: mode, bindingId: f.binding.id, agentId: "wiki", task: "整理事实", sourceText: "PRIVATE_USER_SOURCE_NEVER_IN_DIAGNOSTICS" });
+			await f.service.waitForIdle(); const job = (await f.jobs.get(created.job.id))!;
+			assert.equal(handlerError, undefined);
+			const expectedTurns = mode === "late_submission" ? 2 : 1;
+			assert.equal(requests.length - beforeRequests, expectedTurns);
+			assert.equal(job.diagnostics?.modelTurns, expectedTurns); assert(!JSON.stringify(job.diagnostics).includes("PRIVATE_"));
+			assert.deepEqual(await readdir(f.vault), ["AGENTS.md", "wiki.schema.json"]);
+			if (entry.code) {
+				assert.equal(job.status, "failed", JSON.stringify(job)); assert.equal(job.failureCode, entry.code); assert.equal(job.diagnostics?.stopReason, entry.stop);
+				assert.equal(job.diagnostics?.submitAttempts, 0); assert.equal(job.candidateBatchId, undefined); assert.deepEqual(await f.reviews.list(), []);
+				const replay = await f.service.create({ ownerId: "owner", operationId: mode, bindingId: f.binding.id, agentId: "wiki", task: "整理事实", sourceText: "PRIVATE_USER_SOURCE_NEVER_IN_DIAGNOSTICS" });
+				assert.equal(replay.job.status, "failed"); assert.equal(replay.job.id, job.id); assert(replay.replayed);
+			} else {
+				assert.equal(job.status, "pending_review", JSON.stringify(job)); assert.equal(job.diagnostics?.submitAttempts, 1); assert.equal(job.failureCode, undefined);
+				assert.equal((await f.reviews.get(job.candidateBatchId!))!.status, "pending_review");
+			}
+		}
+	} finally {
+		for (const f of fixtures) await f.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+		resetSharedModelRuntime(); if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 test("独立Curator真实SDK尊重Wiki显式thinkingLevel而非SDK默认档位", { timeout: 15_000 }, async () => {
- const root = await mkdtemp(path.join(tmpdir(), "pt-curator-thinking-sdk-")), oldAgentDir = process.env.PI_CODING_AGENT_DIR;
- process.env.PI_CODING_AGENT_DIR = path.join(root, "pi-agent");
- const requests: Array<RequestBody & { reasoning_effort?: string }> = [];
- const server = createServer(async (req, res) => {
-  const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
-  const body = JSON.parse(Buffer.concat(chunks).toString()); requests.push(body);
-  res.writeHead(200, { "content-type": "text/event-stream" });
-  const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: "thinking-fixture", object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-  send({ role: "assistant", tool_calls: [{ index: 0, id: "submit-nochanges", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ pages: [] }) } }] });
-  send({}, "tool_calls"); res.end("data: [DONE]\n\n");
- });
- let f: Awaited<ReturnType<typeof fixture>> | undefined;
- try {
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  const address = server.address(); assert(address && typeof address === "object");
-  await upsertCustomProvider("curator-sdk-fixture", { name: "Thinking fixture", baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", models: [{ id: "fixture-model", reasoning: true }] });
-  await applyThinkingCapabilityOverrides({ "curator-sdk-fixture/fixture-model": { supportsReasoningEffort: true } });
-  const authPath = path.join(root, "auth.json"); await writeFile(authPath, JSON.stringify({ "curator-sdk-fixture": { type: "api_key", key: "fixture-only" } }));
-  resetSharedModelRuntime(); configureSharedModelRuntime({ authPath });
-  const location = path.join(root, "fixture"); await mkdir(location); f = await fixture(location, 5_000);
-  const wiki = (await f.teams.getAgent("wiki"))!;
-  await f.teams.upsertAgent({ ...wiki, connector: { ...wiki.connector!, config: { ...wiki.connector!.config, thinkingLevel: "low" } } });
-  const created = await f.service.create({ ownerId: "owner", operationId: "explicit-thinking", bindingId: f.binding.id, agentId: "wiki", task: "检查无需修改" });
-  await f.service.waitForIdle(); const job = (await f.jobs.get(created.job.id))!;
-  assert.equal(job.status, "no_changes", JSON.stringify(job)); assert.equal(requests.length, 1); assert.equal(requests[0]!.reasoning_effort, "low");
-  assert.deepEqual(requests[0]!.tools?.map(tool => tool.function?.name).sort(), expectedTools);
-  const files = await readdir(path.join(location, "cache", "curator-sessions"));
-  const session = await readFile(path.join(location, "cache", "curator-sessions", files.find(file => file.endsWith(".jsonl"))!), "utf8");
-  const entries = session.trim().split("\n").map(line => JSON.parse(line));
-  assert.equal(entries.find(entry => entry.type === "thinking_level_change").thinkingLevel, "low", "真实SDK持久会话记录与外发effort均来自Wiki配置");
-  assert.deepEqual(await readdir(f.vault), ["AGENTS.md", "wiki.schema.json"]);
- } finally {
-  await f?.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
-  resetSharedModelRuntime(); if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
-  await rm(root, { recursive: true, force: true });
- }
+	const root = await mkdtemp(path.join(tmpdir(), "pt-curator-thinking-sdk-")), oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = path.join(root, "pi-agent");
+	const requests: Array<RequestBody & { reasoning_effort?: string }> = [];
+	const server = createServer(async (req, res) => {
+		const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
+		const body = JSON.parse(Buffer.concat(chunks).toString()); requests.push(body);
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: "thinking-fixture", object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+		send({ role: "assistant", tool_calls: [{ index: 0, id: "submit-nochanges", type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({}) } }] });
+		send({}, "tool_calls"); res.end("data: [DONE]\n\n");
+	});
+	let f: Awaited<ReturnType<typeof fixture>> | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+		const address = server.address(); assert(address && typeof address === "object");
+		await upsertCustomProvider("curator-sdk-fixture", { name: "Thinking fixture", baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", models: [{ id: "fixture-model", reasoning: true }] });
+		await applyThinkingCapabilityOverrides({ "curator-sdk-fixture/fixture-model": { supportsReasoningEffort: true } });
+		const authPath = path.join(root, "auth.json"); await writeFile(authPath, JSON.stringify({ "curator-sdk-fixture": { type: "api_key", key: "fixture-only" } }));
+		resetSharedModelRuntime(); configureSharedModelRuntime({ authPath });
+		const location = path.join(root, "fixture"); await mkdir(location); f = await fixture(location, 5_000);
+		const wiki = (await f.teams.getAgent("wiki"))!;
+		await f.teams.upsertAgent({ ...wiki, connector: { ...wiki.connector!, config: { ...wiki.connector!.config, thinkingLevel: "low" } } });
+		const created = await f.service.create({ ownerId: "owner", operationId: "explicit-thinking", bindingId: f.binding.id, agentId: "wiki", task: "检查无需修改" });
+		await f.service.waitForIdle(); const job = (await f.jobs.get(created.job.id))!;
+		assert.equal(job.status, "no_changes", JSON.stringify(job)); assert.equal(requests.length, 1); assert.equal(requests[0]!.reasoning_effort, "low");
+		assert.deepEqual(requests[0]!.tools?.map(tool => tool.function?.name).sort(), expectedTools);
+		const files = await readdir(path.join(location, "cache", "curator-sessions"));
+		const session = await readFile(path.join(location, "cache", "curator-sessions", files.find(file => file.endsWith(".jsonl"))!), "utf8");
+		const entries = session.trim().split("\n").map(line => JSON.parse(line));
+		assert.equal(entries.find(entry => entry.type === "thinking_level_change").thinkingLevel, "low", "真实SDK持久会话记录与外发effort均来自Wiki配置");
+		assert.deepEqual(await readdir(f.vault), ["AGENTS.md", "wiki.schema.json"]);
+	} finally {
+		await f?.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+		resetSharedModelRuntime(); if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 test("冷启动SDK只收到继续时从宿主发现并恢复原饭局，提交原来源且不重复候选", { timeout: 30_000 }, async () => {
@@ -426,20 +496,36 @@ test("冷启动SDK只收到继续时从宿主发现并恢复原饭局，提交�
 		try {
 			const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
 			const body = JSON.parse(Buffer.concat(chunks).toString()) as RequestBody; requests++;
-			const toolResults = (body.messages ?? []).filter(m => m.role === "tool").map(m => { try { return JSON.parse(typeof m.content === "string" ? m.content : "{}"); } catch { return {}; } });
-			const prepared = [...toolResults].reverse().find(value => value.context?.sources);
-			const context = [...toolResults].reverse().find(value => value.curationTasks);
-			const turn = repeat ? requests - 3 : requests;
-			const name = turn === 1 ? "knowledge_context" : turn === 2 ? "knowledge_prepare_candidate" : "knowledge_submit_candidate";
-			if (turn === 1) assert((body.messages ?? []).some(m => m.role === "user" && (typeof m.content === "string" ? m.content : m.content?.map(b => b.text ?? "").join("") ?? "").includes("继续")));
-			if (turn === 2) { assert.equal(context.curationTasks[0].jobId, jobId); assert.equal(context.curationTasks[0].resumable, !repeat); }
-			if (turn === 3) {
-				assert.equal(prepared.context.sources.length, 1); assert.equal(prepared.context.sources[0].id, sourceId);
-				assert.match(prepared.context.sources[0].content, /刘大强.*周泽宇.*北京/); assert.match(prepared.context.task, /2026-10-03/);
-			}
-			const args = turn === 1 ? {} : turn === 2 ? { bindingId, jobId } : { bindingId, pages: [{ path: "facts/dinner.md", content: `---\ntype: fact\ntitle: 北京饭局\nsources: [${sourceId}]\n---\n2026-10-03 20:00，用户和刘大强、周泽宇在北京有一个饭局。\n`, reason: "恢复原饭局" }] };
+			const toolResults = parseToolMessages(body);
+			const context = [...toolResults].reverse().find(value => value.curationTasks) as { curationTasks: Array<{ jobId: string; resumable: boolean }> } | undefined;
+			const turn = repeat ? requests - 5 : requests;
 			const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: `resume-${requests}`, object: "chat.completion.chunk", created: 1780000000, model: "fixture-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-			res.writeHead(200, { "content-type": "text/event-stream" }); send({ role: "assistant", tool_calls: [{ index: 0, id: `resume-${requests}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }); send({}, "tool_calls"); res.end("data: [DONE]\n\n");
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			if (turn === 1) {
+				assert((body.messages ?? []).some(m => m.role === "user" && (typeof m.content === "string" ? m.content : m.content?.map(b => b.text ?? "").join("") ?? "").includes("继续")));
+				send({ role: "assistant", tool_calls: [{ index: 0, id: `resume-${requests}`, type: "function", function: { name: "knowledge_context", arguments: "{}" } }] }); send({}, "tool_calls");
+			} else if (turn === 2) {
+				assert.equal(context!.curationTasks[0]!.jobId, jobId); assert.equal(context!.curationTasks[0]!.resumable, !repeat);
+				send({ role: "assistant", tool_calls: [{ index: 0, id: `resume-${requests}`, type: "function", function: { name: "knowledge_prepare_candidate", arguments: JSON.stringify({ bindingId, jobId }) } }] }); send({}, "tool_calls");
+			} else if (repeat) {
+				const prepared = toolResults.at(-1) as { status?: string };
+				assert.equal(prepared.status, "pending_review");
+				send({ role: "assistant", content: "原任务已进入待审核状态，无需重复提交。" }); send({}, "stop");
+			} else if (turn === 3) {
+				send({ role: "assistant", tool_calls: [
+					{ index: 0, id: "read-src", type: "function", function: { name: "knowledge_task_read", arguments: JSON.stringify({ path: `sources/${sourceId}.md` }) } },
+					{ index: 1, id: "read-task", type: "function", function: { name: "knowledge_task_read", arguments: JSON.stringify({ path: "task.md" }) } },
+				] }); send({}, "tool_calls");
+			} else if (turn === 4) {
+				const srcRead = toolResults.find(v => v.path === `sources/${sourceId}.md`) as { content?: string };
+				const taskRead = toolResults.find(v => v.path === "task.md") as { content?: string };
+				assert.match(srcRead.content ?? "", /刘大强.*周泽宇.*北京/); assert.match(taskRead.content ?? "", /2026-10-03/);
+				const content = `---\ntype: fact\ntitle: 北京饭局\nsources: [${sourceId}]\n---\n2026-10-03 20:00，用户和刘大强、周泽宇在北京有一个饭局。\n`;
+				send({ role: "assistant", tool_calls: [{ index: 0, id: `write-${requests}`, type: "function", function: { name: "knowledge_task_write", arguments: JSON.stringify({ path: "library/facts/dinner.md", content }) } }] }); send({}, "tool_calls");
+			} else {
+				send({ role: "assistant", tool_calls: [{ index: 0, id: `submit-${requests}`, type: "function", function: { name: "knowledge_submit_candidate", arguments: JSON.stringify({ bindingId, summary: "恢复原饭局" }) } }] }); send({}, "tool_calls");
+			}
+			res.end("data: [DONE]\n\n");
 		} catch (caught) { error = caught; res.end("data: [DONE]\n\n"); }
 	});
 	let f: Awaited<ReturnType<typeof fixture>> | undefined, handle: string | undefined;
@@ -457,12 +543,12 @@ test("冷启动SDK只收到继续时从宿主发现并恢复原饭局，提交�
 		const driver = new LocalPiDriver({ executionProfile: "wiki_curator", model: "curator-sdk-fixture/fixture-model", sessionDir: path.join(root, "worker-sessions"), knowledgeFor: async () => restarted.workerSurface(await f!.runtime.mount(scope, [bindingId]), { ...scope, operationId: "continue", resolveSources: async () => { throw new Error("不准拿继续做新事实"); } }, "wiki") });
 		let result: Extract<AgentEvent, { type: "completed" }> | undefined;
 		for await (const event of driver.run({ requestId: "continue", message: "继续" }, { cwd: f.cwd, env: {}, delegationId: "resumed" })) if (event.type === "completed") result = event;
-		assert.equal(error, undefined); assert.ok(result); handle = result.result.sessionHandle; assert.match(result.result.content ?? "", /pending_review/); assert.equal(requests, 3);
+		assert.equal(error, undefined); assert.ok(result); handle = result.result.sessionHandle; assert.match(result.result.content ?? "", /pending_review/); assert.equal(requests, 5);
 		assert.equal((await f.jobs.list()).length, 1); assert.equal((await f.reviews.list()).length, 1);
 		assert.deepEqual(await readdir(f.vault), ["AGENTS.md", "wiki.schema.json"]);
 		repeat = true;
 		for await (const event of driver.continue({ requestId: "again", sessionHandle: handle!, message: "继续" }, { cwd: f.cwd, env: {}, delegationId: "again" })) if (event.type === "completed") result = event;
-		assert.equal(error, undefined); assert.equal(requests, 5); assert.equal((await f.jobs.list()).length, 1); assert.equal((await f.reviews.list()).length, 1);
+		assert.equal(error, undefined); assert.equal(requests, 8); assert.equal((await f.jobs.list()).length, 1); assert.equal((await f.reviews.list()).length, 1);
 	} finally {
 		if (handle) liveWorkerSession(handle)?.dispose(); await f?.service.waitForIdle(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
 		resetSharedModelRuntime(); if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousDir;

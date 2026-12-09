@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
-	RoomEventConflictError,
 	RoomEventStore,
 	type RoomEvent,
+	type RoomEventProcessRef,
+	type RoomEventToolSummary,
+	type RoomEventTurnMeta,
 } from "./room-event-store.js";
 import {
 	ParticipantTurnStore,
@@ -53,6 +55,30 @@ export interface ProjectionResult {
 	event?: RoomEvent;
 	created: boolean;
 	watermarkAdvanced: boolean;
+}
+
+export interface TurnFinishMeta {
+	fromEntryId?: string;
+	toEntryId?: string;
+	durationMs?: number;
+	toolSummary?: RoomEventToolSummary;
+}
+
+function buildTurnMeta(turn: ParticipantTurn): RoomEventTurnMeta {
+	const processRef: RoomEventProcessRef = turn.execution?.kind === "direct_chat"
+		? { kind: "delegation_timeline", delegationId: turn.execution.delegationId }
+		: {
+			kind: "agent_session",
+			agentSessionId: turn.agentSessionId,
+			...(turn.fromEntryId ? { fromEntryId: turn.fromEntryId } : {}),
+			...(turn.toEntryId ? { toEntryId: turn.toEntryId } : {}),
+		};
+	return {
+		participantTurnId: turn.id,
+		...(turn.durationMs !== undefined ? { durationMs: turn.durationMs } : {}),
+		...(turn.toolSummary ? { toolSummary: turn.toolSummary } : {}),
+		processRef,
+	};
 }
 
 function terminalText(status: ParticipantTurnStatus, reason: string | undefined, finalContent: string | undefined): string {
@@ -131,7 +157,7 @@ export class RoomTurnService {
 	}
 
 	/** final 只落 Turn（pending）；公共投影由 project() 单独完成。 */
-	async complete(roomSessionId: string, turnId: string, finalContent: string): Promise<ParticipantTurn> {
+	async complete(roomSessionId: string, turnId: string, finalContent: string, meta?: TurnFinishMeta): Promise<ParticipantTurn> {
 		if (!finalContent.trim()) throw new RoomTurnConflictError(roomSessionId, "completed Turn 的 finalContent 不能为空");
 		const current = await this.deps.turns.get(roomSessionId, turnId);
 		if (!current) throw new RoomTurnNotFoundError(roomSessionId, turnId);
@@ -139,25 +165,40 @@ export class RoomTurnService {
 			throw new RoomTurnServiceError("input_not_durable", `turn ${turnId} 仍有未确认的输入，不能 completed`);
 		}
 		await this.ensureRunning(roomSessionId, current);
-		return this.deps.turns.update(roomSessionId, turnId, { status: "completed", finalContent });
+		return this.deps.turns.update(roomSessionId, turnId, {
+			status: "completed",
+			finalContent,
+			...(meta?.fromEntryId ? { fromEntryId: meta.fromEntryId } : {}),
+			...(meta?.toEntryId ? { toEntryId: meta.toEntryId } : {}),
+			...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+			...(meta?.toolSummary ? { toolSummary: meta.toolSummary } : {}),
+		});
 	}
 
-	/** 输入确认落盘/接单；只有 durable 的输入才把 binding 水位推进到该事件。 */
+	/** 输入确认落盘/接单；只有 durable 的输入才把 binding 水位推进到该事件（含 CAS 重试防并发 followUp 冲突）。 */
 	async markInputDurable(roomSessionId: string, turnId: string, operationId: string, agentUserEntryId?: string): Promise<{ turn: ParticipantTurn; watermarkAdvanced: boolean }> {
 		const turn = await this.deps.turns.get(roomSessionId, turnId);
 		if (!turn) throw new RoomTurnNotFoundError(roomSessionId, turnId);
 		const input = turn.inputs.find((item) => item.operationId === operationId);
 		if (!input) throw new RoomTurnConflictError(roomSessionId, `输入 ${operationId} 不属于 turn ${turnId}`);
 		const updated = await this.deps.turns.markInputDurable(roomSessionId, turnId, operationId, agentUserEntryId);
-		const binding = await this.deps.bindings.findActiveBySession(roomSessionId, updated.agentSessionId);
-		if (!binding) return { turn: updated, watermarkAdvanced: false };
 		const events = await this.deps.events.read(roomSessionId);
 		const target = events.find((event) => event.id === input.contextThroughRoomEventId);
 		if (!target) throw new RoomTurnServiceError("invalid_cutoff", `输入 cutoff 事件不存在: ${input.contextThroughRoomEventId}`);
-		const current = binding.lastRoomEntryId ? events.find((event) => event.id === binding.lastRoomEntryId) : undefined;
-		if (current && current.seq >= target.seq) return { turn: updated, watermarkAdvanced: false };
-		await this.deps.bindings.advanceWatermark(roomSessionId, binding.agentId, binding.revision, target.id);
-		return { turn: updated, watermarkAdvanced: true };
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			const binding = await this.deps.bindings.findActiveBySession(roomSessionId, updated.agentSessionId);
+			if (!binding) return { turn: updated, watermarkAdvanced: false };
+			const current = binding.lastRoomEntryId ? events.find((event) => event.id === binding.lastRoomEntryId) : undefined;
+			if (current && current.seq >= target.seq) return { turn: updated, watermarkAdvanced: false };
+			try {
+				await this.deps.bindings.advanceWatermark(roomSessionId, binding.agentId, binding.revision, target.id);
+				return { turn: updated, watermarkAdvanced: true };
+			} catch (error) {
+				if (error instanceof ParticipantBindingRevisionConflictError && attempt < 4) continue;
+				throw error;
+			}
+		}
+		return { turn: updated, watermarkAdvanced: false };
 	}
 
 	/** 启动/首次访问时把上一个进程遗留的活回合标成 unknown，等待用户显式 close-unknown。 */
@@ -184,17 +225,33 @@ export class RoomTurnService {
 		return { turn, projection: await this.project(roomSessionId, turnId) };
 	}
 
-	async fail(roomSessionId: string, turnId: string, reason: string, finalContent?: string): Promise<ParticipantTurn> {
+	async fail(roomSessionId: string, turnId: string, reason: string, finalContent?: string, meta?: TurnFinishMeta): Promise<ParticipantTurn> {
 		const current = await this.deps.turns.get(roomSessionId, turnId);
 		if (!current) throw new RoomTurnNotFoundError(roomSessionId, turnId);
 		if (current.status === "admitted") await this.ensureRunning(roomSessionId, current);
-		return this.deps.turns.update(roomSessionId, turnId, { status: "failed", terminalReason: reason, ...(finalContent ? { finalContent } : {}) });
+		return this.deps.turns.update(roomSessionId, turnId, {
+			status: "failed",
+			terminalReason: reason,
+			...(finalContent ? { finalContent } : {}),
+			...(meta?.fromEntryId ? { fromEntryId: meta.fromEntryId } : {}),
+			...(meta?.toEntryId ? { toEntryId: meta.toEntryId } : {}),
+			...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+			...(meta?.toolSummary ? { toolSummary: meta.toolSummary } : {}),
+		});
 	}
 
-	async cancel(roomSessionId: string, turnId: string, reason: string, finalContent?: string): Promise<ParticipantTurn> {
+	async cancel(roomSessionId: string, turnId: string, reason: string, finalContent?: string, meta?: TurnFinishMeta): Promise<ParticipantTurn> {
 		const current = await this.deps.turns.get(roomSessionId, turnId);
 		if (!current) throw new RoomTurnNotFoundError(roomSessionId, turnId);
-		return this.deps.turns.update(roomSessionId, turnId, { status: "cancelled", terminalReason: reason, ...(finalContent ? { finalContent } : {}) });
+		return this.deps.turns.update(roomSessionId, turnId, {
+			status: "cancelled",
+			terminalReason: reason,
+			...(finalContent ? { finalContent } : {}),
+			...(meta?.fromEntryId ? { fromEntryId: meta.fromEntryId } : {}),
+			...(meta?.toEntryId ? { toEntryId: meta.toEntryId } : {}),
+			...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+			...(meta?.toolSummary ? { toolSummary: meta.toolSummary } : {}),
+		});
 	}
 
 	/**
@@ -209,7 +266,8 @@ export class RoomTurnService {
 		}
 		const binding = await this.deps.bindings.findActiveBySession(roomSessionId, turn.agentSessionId);
 		if (!binding) throw new RoomTurnServiceError("participant_binding_required", `turn ${turnId} 的 agentSession 没有 active binding`);
-		const hasContent = Boolean(turn.finalContent?.trim());
+		// 铁律：只有 completed 的终稿才作为 kind="message" 发布进公共上下文；cancelled/failed/interrupted_unknown 一律只写 terminal。
+		const hasContent = turn.status === "completed" && Boolean(turn.finalContent?.trim());
 		const kind = hasContent ? "message" : "terminal";
 		const content = hasContent ? turn.finalContent! : terminalText(turn.status, turn.terminalReason, undefined);
 		const projected = await this.deps.events.appendIdempotent(roomSessionId, {
@@ -219,6 +277,8 @@ export class RoomTurnService {
 			content,
 			mentions: [],
 			sourceParticipantTurnId: turn.id,
+			replyToEventId: turn.sourceRoomEventId,
+			turnMeta: buildTurnMeta(turn),
 			createdAt: this.now(),
 		});
 		let watermarkAdvanced = false;
@@ -226,7 +286,10 @@ export class RoomTurnService {
 		if (kind === "message" && allDurable) {
 			const events = await this.deps.events.read(roomSessionId);
 			const current = binding.lastRoomEntryId ? events.find((event) => event.id === binding.lastRoomEntryId) : undefined;
-			if (!current || current.seq < projected.event.seq) {
+			// 仅当中间没有其他成员插入的新事件（即 seq 恰好紧邻 current.seq + 1）时才推进到自己的 final；
+			// 并行多 @ 或交错回合中若有他人插入事件，水位保持在 current.seq，避免跳过他人终稿。
+			const currentSeq = current?.seq ?? 0;
+			if (projected.event.seq === currentSeq + 1) {
 				try {
 					await this.deps.bindings.advanceWatermark(roomSessionId, binding.agentId, binding.revision, projected.event.id);
 					watermarkAdvanced = true;
@@ -245,11 +308,6 @@ export class RoomTurnService {
 		}
 		const refreshed = await this.deps.turns.get(roomSessionId, turnId);
 		return { turn: refreshed ?? turn, event: projected.event, created: projected.created, watermarkAdvanced };
-	}
-
-	/** 只写 terminal 的显式投影（例如没有 final 的失败）。 */
-	async projectTerminal(roomSessionId: string, turnId: string): Promise<ProjectionResult> {
-		return this.project(roomSessionId, turnId);
 	}
 
 	/** 启动/重连对账：补齐所有 pending 的终态投影。 */

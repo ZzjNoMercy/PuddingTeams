@@ -4,8 +4,8 @@ import type { KnowledgeBindingRegistry } from "../bindings.js";
 import type { KnowledgeObjectStore } from "../objects.js";
 import { ReviewStoreError, type ReturnRevisionInput, type ReviewStore, type StoredReviewBatch } from "./review-store.js";
 import type { PublishJournal } from "./publish-journal.js";
-import { assertConflictResolution } from "./conflict-resolution.js";
-import { withKnowledgeMutation } from "../mutation-lock.js";
+import { assertConflictResolution } from "./decide.js";
+import { withKnowledgeMutation } from "../contracts.js";
 
 /** Durable returned batch is the outbox; creation is idempotent across both stores. */
 export class WikiRevisionService {

@@ -4,9 +4,8 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { KnowledgeBinding } from "./contracts.js";
-import { assessAcceptedNote } from "./schema-impact.js";
+import { assessAcceptedNote, schemaContentPrefix, schemaEntityDirectory } from "./schema-impact.js";
 import { copySchemaPreset } from "./schema-presets.js";
-import { schemaContentPrefix, schemaEntityDirectory } from "./schema-layout.js";
 
 test("结构化Wiki目录按真实内容区统一：根绑定、子根、平铺与无关wiki目录", async () => {
 	const root = await mkdtemp(path.join(tmpdir(), "pt-schema-layout-"));
